@@ -60,11 +60,12 @@ pub fn etag_response_from_bytes(
         }
     };
 
-    let if_none_match = request_headers
-        .get(IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok());
+    let is_not_modified = request_headers
+        .get_all(IF_NONE_MATCH)
+        .iter()
+        .any(|v| etag_matches(v.to_str().ok(), resolved_etag));
 
-    let mut builder = if etag_matches(if_none_match, resolved_etag) {
+    let mut builder = if is_not_modified {
         Response::builder().status(StatusCode::NOT_MODIFIED)
     } else {
         Response::builder()
@@ -84,7 +85,7 @@ pub fn etag_response_from_bytes(
         }
     }
 
-    if etag_matches(if_none_match, resolved_etag) {
+    if is_not_modified {
         builder.body(Body::empty()).expect("valid 304 response")
     } else {
         builder.body(Body::from(body)).expect("valid JSON response")
@@ -149,5 +150,24 @@ mod tests {
             resp.headers().get("cache-control").unwrap(),
             "public, max-age=30"
         );
+    }
+
+    #[test]
+    fn returns_304_when_second_if_none_match_header_matches() {
+        let body = Bytes::from_static(br#"{"status":"ok"}"#);
+        let tag = compute_etag(&body);
+        let mut headers = HeaderMap::new();
+        headers.append(IF_NONE_MATCH, HeaderValue::from_static("\"stale-etag\""));
+        headers.append(IF_NONE_MATCH, HeaderValue::from_str(&tag).unwrap());
+
+        let resp = etag_response_from_bytes(
+            body,
+            &headers,
+            Some(&tag),
+            StatusCode::OK,
+            &[("Cache-Control", "public, max-age=30")],
+        );
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers().get(ETAG).unwrap(), &tag);
     }
 }

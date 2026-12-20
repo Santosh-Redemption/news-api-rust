@@ -3,12 +3,12 @@ use std::str::FromStr;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequestParts, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{patch, post};
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::config::Settings;
 use crate::db::repo::{DevelopingEventRow, insert_outbox_event, strip_fact_attributions};
-use crate::error::ApiError;
+use crate::error::{ApiError, AppBytes, AppPath};
 use crate::models::DoubleOption;
 use crate::models::map_contract::{DevelopingEventStatus, DevelopingEventTier};
 use crate::routes::events::build_developing_event_summaries;
@@ -626,14 +626,28 @@ pub async fn retire_incident_alerts_for_refs(
     Ok(retired.len() as i64)
 }
 
+/// Extractor that validates the admin Bearer token before path/body extractors run.
+struct AdminAuth;
+
+impl FromRequestParts<AppState> for AdminAuth {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        require_admin_auth(&state.settings, &parts.headers)?;
+        Ok(Self)
+    }
+}
+
 /// Manually promote/create a `DevelopingEvent` from one or more `NewsCluster`s
 /// (`POST /api/v1/admin/news/events`).
 async fn create_developing_event_admin(
+    _auth: AdminAuth,
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    AppBytes(body): AppBytes,
 ) -> Result<Response, ApiError> {
-    require_admin_auth(&state.settings, &headers)?;
     let payload: CreateDevelopingEventRequest = parse_admin_json(&body)?;
     if payload.cluster_ids.is_empty() {
         return Err(ApiError::invalid_parameter(
@@ -810,12 +824,11 @@ async fn create_developing_event_admin(
 /// Apply operator overrides (pin, retire, tier, manual text, attach/detach clusters)
 /// (`PATCH /api/v1/admin/news/events/{event_id}`).
 async fn patch_developing_event_admin(
+    _auth: AdminAuth,
     State(state): State<AppState>,
-    Path(event_id): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
+    AppPath(event_id): AppPath<String>,
+    AppBytes(body): AppBytes,
 ) -> Result<Response, ApiError> {
-    require_admin_auth(&state.settings, &headers)?;
     let payload: PatchDevelopingEventRequest = parse_admin_json(&body)?;
     let eid = parse_uuid(&event_id)?;
     let now_utc = Utc::now();

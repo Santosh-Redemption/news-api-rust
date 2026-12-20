@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::cache::CachedResponse;
 use crate::db::repo::{AlertRow, get_alert_by_id, list_active_alerts};
-use crate::error::{ApiError, AppQuery};
+use crate::error::{ApiError, AppPath, AppQuery};
 use crate::etag::{build_etag_json_response, compute_etag, etag_response_from_bytes};
 use crate::models::alerts_api::{
     AlertCertainty, AlertDetail, AlertListResponse, AlertLocationPrecision,
@@ -286,7 +286,7 @@ async fn list_alerts(
 /// Return full `AlertDetail` payload for a single official alert (`GET /api/v1/alerts/{alert_id}`).
 async fn get_alert_detail(
     State(state): State<AppState>,
-    Path(alert_id): Path<String>,
+    AppPath(alert_id): AppPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let aid = parse_uuid(&alert_id)?;

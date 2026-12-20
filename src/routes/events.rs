@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
@@ -22,7 +22,7 @@ use crate::db::repo::{
     hydrate_pin_details, list_active_developing_events, safe_coverage_breakdown,
     strip_fact_attributions,
 };
-use crate::error::{ApiError, AppQuery};
+use crate::error::{ApiError, AppPath, AppQuery};
 use crate::etag::{compute_etag, etag_response_from_bytes};
 use crate::models::map_contract::{
     AlertCategory, ArticleSource, DEFAULT_TIMEZONE, DevelopingEventDetail,
@@ -528,7 +528,7 @@ async fn list_developing_events(
 /// (`GET /api/v1/news/events/{event_id}`).
 async fn get_developing_event_detail(
     State(state): State<AppState>,
-    Path(event_id): Path<String>,
+    AppPath(event_id): AppPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let eid = parse_uuid(&event_id)?;

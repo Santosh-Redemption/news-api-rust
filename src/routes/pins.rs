@@ -1,5 +1,5 @@
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
@@ -16,7 +16,7 @@ use crate::cache::CachedResponse;
 use crate::db::repo::{
     fetch_cluster_detail_by_id, hydrate_pin_details, resolve_merged_cluster_id,
 };
-use crate::error::{ApiError, AppQuery};
+use crate::error::{ApiError, AppPath, AppQuery};
 use crate::etag::{build_etag_json_response, compute_etag, etag_response_from_bytes};
 use crate::models::map_contract::{
     DEFAULT_TIMEZONE, GEOJSON_FEATURE, GEOJSON_FEATURE_COLLECTION, GeoJsonPoint,
@@ -260,7 +260,7 @@ async fn get_pins_day_slice(
 /// Return full Rich Pin Card payload (`NewsPinDetail`) for a news cluster.
 async fn get_news_pin_detail(
     State(state): State<AppState>,
-    Path(cluster_id): Path<String>,
+    AppPath(cluster_id): AppPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let cid = parse_uuid(&cluster_id)?;

@@ -1,9 +1,10 @@
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{FromRequest, FromRequestParts, Query, Request};
+use axum::extract::rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -108,13 +109,30 @@ impl From<sqlx::Error> for ApiError {
     }
 }
 
+fn extract_backtick_field(msg: &str) -> Option<&str> {
+    let start = msg.find('`')?;
+    let rest = &msg[start + 1..];
+    let end = rest.find('`')?;
+    Some(&rest[..end])
+}
+
 fn classify_rejection_message(msg: &str) -> ApiError {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("missing field") || lower.contains("failed to deserialize") {
-        if lower.contains("date") {
+    if (lower.contains("missing field") || lower.contains("failed to deserialize"))
+        && let Some(field) = extract_backtick_field(msg)
+    {
+        if field == "date" || (lower.contains("missing field") && matches!(field, "from" | "to")) {
             return ApiError::invalid_date("Invalid date parameter. Expected YYYY-MM-DD.");
         }
-        if lower.contains("id") {
+        if matches!(
+            field,
+            "cluster_id"
+                | "alert_id"
+                | "event_id"
+                | "cluster_ids"
+                | "attach_cluster_ids"
+                | "detach_cluster_ids"
+        ) {
             return ApiError::invalid_id("Invalid UUID identifier.");
         }
     }
@@ -129,14 +147,28 @@ impl From<QueryRejection> for ApiError {
 }
 
 impl From<PathRejection> for ApiError {
-    fn from(rejection: PathRejection) -> Self {
-        classify_rejection_message(&rejection.body_text())
+    fn from(_rejection: PathRejection) -> Self {
+        ApiError::invalid_id("Invalid UUID identifier.")
     }
 }
 
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
         classify_rejection_message(&rejection.body_text())
+    }
+}
+
+impl From<BytesRejection> for ApiError {
+    fn from(rejection: BytesRejection) -> Self {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "PAYLOAD_TOO_LARGE",
+                rejection.body_text(),
+            );
+        }
+        ApiError::invalid_parameter("Request body could not be read.")
+            .with_details(serde_json::json!({ "errors": [{ "msg": rejection.body_text() }] }))
     }
 }
 
@@ -155,6 +187,43 @@ where
         Query::<T>::from_request_parts(parts, state)
             .await
             .map(|Query(inner)| AppQuery(inner))
+            .map_err(ApiError::from)
+    }
+}
+
+/// Wrapper around `axum::extract::Path` returning `ApiErrorResponse` JSON on rejection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppPath<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for AppPath<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Path(inner)| AppPath(inner))
+            .map_err(ApiError::from)
+    }
+}
+
+/// Wrapper around `axum::body::Bytes` returning `ApiErrorResponse` JSON on rejection.
+#[derive(Debug, Clone, Default)]
+pub struct AppBytes(pub Bytes);
+
+impl<S> FromRequest<S> for AppBytes
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Bytes::from_request(req, state)
+            .await
+            .map(AppBytes)
             .map_err(ApiError::from)
     }
 }
@@ -222,6 +291,27 @@ mod tests {
         assert_eq!(
             classify_rejection_message(
                 "Failed to deserialize query string: missing field `overlay`"
+            )
+            .code,
+            "INVALID_PARAMETER"
+        );
+        assert_eq!(
+            classify_rejection_message(
+                "Failed to deserialize query string: limit: invalid digit found in string"
+            )
+            .code,
+            "INVALID_PARAMETER"
+        );
+        assert_eq!(
+            classify_rejection_message(
+                "Failed to deserialize query string: provided string was not `true` or `false`"
+            )
+            .code,
+            "INVALID_PARAMETER"
+        );
+        assert_eq!(
+            classify_rejection_message(
+                "Failed to deserialize query string: duplicate field `district_id`"
             )
             .code,
             "INVALID_PARAMETER"

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::str::FromStr;
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
@@ -25,7 +25,7 @@ use crate::db::repo::{
     list_cluster_revisions, resolve_merged_cluster_id, safe_coverage_breakdown,
     strip_fact_attributions,
 };
-use crate::error::{ApiError, AppQuery};
+use crate::error::{ApiError, AppPath, AppQuery};
 use crate::etag::{compute_etag, etag_response_from_bytes};
 use crate::models::map_contract::{
     DEFAULT_TIMEZONE, DevelopingEventStatus, DevelopingEventTier, LanguageCode, LocationPrecision,
@@ -1069,7 +1069,7 @@ async fn load_thread_clusters(
 /// Return full Event Traceback payload (`ClusterTraceResponse`) for the Portal.
 async fn get_cluster_trace(
     State(state): State<AppState>,
-    Path(cluster_id): Path<String>,
+    AppPath(cluster_id): AppPath<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let mut cid = parse_uuid(&cluster_id)?;
