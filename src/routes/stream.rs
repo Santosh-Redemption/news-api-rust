@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -78,34 +77,42 @@ async fn stream_events(
     // Subscribe BEFORE replaying from Postgres so no events are lost in the gap.
     let mut event_rx = state.sse_hub.subscribe();
     let pool = state.pool.clone();
+    let shutdown = state.shutdown.clone();
     let (tx, rx) = mpsc::channel::<Bytes>(STREAM_CHANNEL_CAPACITY);
 
     tokio::spawn(async move {
-        if tx.send(Bytes::from_static(CONNECTED_FRAME)).await.is_err() {
+        if shutdown.is_cancelled() || tx.send(Bytes::from_static(CONNECTED_FRAME)).await.is_err() {
             return;
         }
 
-        let mut seen_seqs: HashSet<i64> = HashSet::new();
+        let mut last_sent_seq: i64 = 0;
 
         if let Some(since_seq) = last_seq {
-            let rows = match sqlx::query_as::<_, OutboxRow>(REPLAY_OUTBOX_SQL)
-                .bind(since_seq)
-                .fetch_all(&pool)
-                .await
-            {
-                Ok(rows) => rows,
-                Err(err) => {
-                    tracing::warn!(
-                        since_seq,
-                        error = %err,
-                        "Failed to replay realtime_outbox for SSE client"
-                    );
-                    return;
+            let rows = tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tx.closed() => return,
+                res = sqlx::query_as::<_, OutboxRow>(REPLAY_OUTBOX_SQL)
+                    .bind(since_seq)
+                    .fetch_all(&pool) => {
+                    match res {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            tracing::warn!(
+                                since_seq,
+                                error = %err,
+                                "Failed to replay realtime_outbox for SSE client"
+                            );
+                            return;
+                        }
+                    }
                 }
             };
 
             for row in rows {
-                if seen_seqs.contains(&row.seq) {
+                if shutdown.is_cancelled() || tx.is_closed() {
+                    return;
+                }
+                if row.seq <= last_sent_seq {
                     continue;
                 }
                 let payload_json = match serde_json::to_string(&row.payload) {
@@ -125,7 +132,7 @@ async fn stream_events(
                     &payload_json,
                     &subs,
                 ) {
-                    seen_seqs.insert(row.seq);
+                    last_sent_seq = row.seq;
                     let frame = format_sse_frame(row.seq, &row.event_type, &payload_json);
                     if tx.send(Bytes::from(frame)).await.is_err() {
                         return;
@@ -134,35 +141,43 @@ async fn stream_events(
             }
         }
 
+        let mut next_heartbeat = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
+
         loop {
-            match tokio::time::timeout(HEARTBEAT_INTERVAL, event_rx.recv()).await {
-                Err(_) => {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                () = tx.closed() => break,
+                () = tokio::time::sleep_until(next_heartbeat) => {
                     if tx.send(Bytes::from_static(HEARTBEAT_FRAME)).await.is_err() {
                         break;
                     }
+                    next_heartbeat = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
                 }
-                Ok(Ok(event)) => {
-                    if seen_seqs.contains(&event.seq) {
-                        continue;
-                    }
-                    if matches_channel(
-                        &event.event_type,
-                        event.district_id.as_deref(),
-                        &event.payload_json,
-                        &subs,
-                    ) {
-                        seen_seqs.insert(event.seq);
-                        let frame =
-                            format_sse_frame(event.seq, &event.event_type, &event.payload_json);
-                        if tx.send(Bytes::from(frame)).await.is_err() {
-                            break;
+                recv = event_rx.recv() => match recv {
+                    Ok(event) => {
+                        if event.seq <= last_sent_seq {
+                            continue;
+                        }
+                        if matches_channel(
+                            &event.event_type,
+                            event.district_id.as_deref(),
+                            &event.payload_json,
+                            &subs,
+                        ) {
+                            last_sent_seq = event.seq;
+                            let frame =
+                                format_sse_frame(event.seq, &event.event_type, &event.payload_json);
+                            if tx.send(Bytes::from(frame)).await.is_err() {
+                                break;
+                            }
+                            next_heartbeat = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
                         }
                     }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "SSE client lagged behind broadcast hub");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                    tracing::warn!(skipped, "SSE client lagged behind broadcast hub");
-                }
-                Ok(Err(broadcast::error::RecvError::Closed)) => break,
             }
         }
     });
@@ -186,4 +201,112 @@ async fn stream_events(
         })?;
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::db::pool::create_pool_lazy;
+    use crate::sse::SseOutboxEvent;
+    use http_body_util::BodyExt;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn sse_stream_terminates_on_shutdown_cancellation() {
+        let settings = Settings::default();
+        let pool = create_pool_lazy(&settings).unwrap();
+        let shutdown = CancellationToken::new();
+        let state = AppState::with_shutdown(pool, settings, shutdown.clone());
+        let resp = stream_events(
+            State(state),
+            HeaderMap::new(),
+            AppQuery(StreamQuery {
+                channels: "news:breaking".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut body = resp.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .expect("connected frame")
+            .expect("some frame")
+            .expect("ok frame")
+            .into_data()
+            .unwrap();
+        assert_eq!(first, Bytes::from_static(CONNECTED_FRAME));
+
+        shutdown.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .expect("stream must end promptly on shutdown");
+        assert!(ended.is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_stream_exits_promptly_on_disconnect_and_dedups_by_seq() {
+        let settings = Settings::default();
+        let pool = create_pool_lazy(&settings).unwrap();
+        let state = AppState::new(pool, settings);
+        let hub = state.sse_hub.clone();
+
+        let resp = stream_events(
+            State(state),
+            HeaderMap::new(),
+            AppQuery(StreamQuery {
+                channels: "news:breaking".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        let mut body = resp.into_body();
+        let _connected = body.frame().await.unwrap().unwrap().into_data().unwrap();
+
+        hub.publish(SseOutboxEvent {
+            seq: 10,
+            event_type: "cluster_upserted".to_string(),
+            district_id: None,
+            affected_dates: vec![],
+            payload_json: "{}".to_string(),
+        });
+        hub.publish(SseOutboxEvent {
+            seq: 10,
+            event_type: "cluster_upserted".to_string(),
+            district_id: None,
+            affected_dates: vec![],
+            payload_json: "{}".to_string(),
+        });
+        hub.publish(SseOutboxEvent {
+            seq: 11,
+            event_type: "cluster_upserted".to_string(),
+            district_id: None,
+            affected_dates: vec![],
+            payload_json: "{}".to_string(),
+        });
+
+        let f1 = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let f2 = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&f1).starts_with("id: 10\n"));
+        assert!(String::from_utf8_lossy(&f2).starts_with("id: 11\n"));
+
+        assert_eq!(hub.receiver_count(), 1);
+        drop(body);
+        // Yield briefly and verify the spawned task dropped its broadcast receiver immediately.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hub.receiver_count(), 0);
+    }
 }

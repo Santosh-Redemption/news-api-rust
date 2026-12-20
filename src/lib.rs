@@ -17,6 +17,7 @@ use axum::Router;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
 use axum::routing::get;
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -32,15 +33,21 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     pub caches: Arc<AppCaches>,
     pub sse_hub: Arc<SseHub>,
+    pub shutdown: CancellationToken,
 }
 
 impl AppState {
     pub fn new(pool: PgPool, settings: Settings) -> Self {
+        Self::with_shutdown(pool, settings, CancellationToken::new())
+    }
+
+    pub fn with_shutdown(pool: PgPool, settings: Settings, shutdown: CancellationToken) -> Self {
         Self {
             pool,
             settings: Arc::new(settings),
             caches: Arc::new(AppCaches::new()),
             sse_hub: Arc::new(SseHub::new()),
+            shutdown,
         }
     }
 }

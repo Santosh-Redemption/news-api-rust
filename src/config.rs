@@ -128,7 +128,10 @@ pub fn parse_pg_connect_options(raw_url: &str) -> Result<PgConnectOptions, Strin
         opts = opts.ssl_mode(mode);
     }
 
-    opts = opts.options([("idle_in_transaction_session_timeout", "60s")]);
+    opts = opts.options([
+        ("idle_in_transaction_session_timeout", "60s"),
+        ("statement_timeout", "180000"),
+    ]);
     Ok(opts)
 }
 

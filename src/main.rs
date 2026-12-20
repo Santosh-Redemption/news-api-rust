@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use news_api::config::Settings;
 use news_api::db::listener::spawn_outbox_listener;
-use news_api::db::pool::create_pool;
+use news_api::db::pool::{create_listener_pool, create_pool, create_pool_lazy};
 use news_api::{AppState, build_app};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -42,7 +42,24 @@ async fn main() -> ExitCode {
     let pool = match create_pool(&settings).await {
         Ok(p) => p,
         Err(err) => {
-            tracing::error!(error = %err, "Failed to initialize PostgreSQL pool");
+            tracing::warn!(
+                error = %err,
+                "Initial PostgreSQL connection failed; starting with lazy pool"
+            );
+            match create_pool_lazy(&settings) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!(error = %e, "Invalid PostgreSQL configuration");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+
+    let listener_pool = match create_listener_pool(&settings) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to initialize PostgreSQL listener pool");
             return ExitCode::FAILURE;
         }
     };
@@ -64,9 +81,10 @@ async fn main() -> ExitCode {
         }
     };
 
-    let state = AppState::new(pool.clone(), settings);
+    let state = AppState::with_shutdown(pool.clone(), settings, shutdown_token.clone());
     let listener_handle = spawn_outbox_listener(
         state.pool.clone(),
+        listener_pool.clone(),
         state.caches.clone(),
         state.sse_hub.clone(),
         shutdown_token.clone(),
@@ -81,6 +99,7 @@ async fn main() -> ExitCode {
 
     shutdown_token.cancel();
     let _ = listener_handle.await;
+    listener_pool.close().await;
     pool.close().await;
 
     if let Err(err) = serve_result {
@@ -110,8 +129,14 @@ async fn shutdown_signal(token: CancellationToken) {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        () = ctrl_c => tracing::info!("Received SIGINT, shutting down"),
-        () = terminate => tracing::info!("Received SIGTERM, shutting down"),
+        () = ctrl_c => {
+            tracing::info!("Received SIGINT, shutting down");
+            token.cancel();
+        }
+        () = terminate => {
+            tracing::info!("Received SIGTERM, shutting down");
+            token.cancel();
+        }
         () = token.cancelled() => {}
     }
 }

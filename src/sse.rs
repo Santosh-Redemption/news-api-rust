@@ -41,6 +41,11 @@ impl SseHub {
     pub fn publish(&self, event: SseOutboxEvent) {
         let _ = self.tx.send(event);
     }
+
+    /// Return the number of currently active subscribers.
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
 }
 
 impl Default for SseHub {

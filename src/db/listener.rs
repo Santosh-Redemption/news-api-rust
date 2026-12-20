@@ -28,19 +28,29 @@ ORDER BY seq ASC
 /// to `sse_hub`. Terminates promptly when `shutdown` is cancelled.
 pub fn spawn_outbox_listener(
     pool: PgPool,
+    listener_pool: PgPool,
     caches: Arc<AppCaches>,
     sse_hub: Arc<SseHub>,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last_seq: i64 = 0;
+        let mut last_seq: Option<i64> = None;
 
         loop {
             if shutdown.is_cancelled() {
                 break;
             }
 
-            match listen_once(&pool, &caches, &sse_hub, &shutdown, &mut last_seq).await {
+            match listen_once(
+                &pool,
+                &listener_pool,
+                &caches,
+                &sse_hub,
+                &shutdown,
+                &mut last_seq,
+            )
+            .await
+            {
                 Ok(()) => break,
                 Err(err) => {
                     tracing::warn!(
@@ -59,33 +69,45 @@ pub fn spawn_outbox_listener(
 
 async fn listen_once(
     pool: &PgPool,
+    listener_pool: &PgPool,
     caches: &AppCaches,
     sse_hub: &SseHub,
     shutdown: &CancellationToken,
-    last_seq: &mut i64,
+    last_seq: &mut Option<i64>,
 ) -> Result<(), sqlx::Error> {
-    if *last_seq == 0 {
+    if last_seq.is_none() {
         let max_seq = sqlx::query_scalar::<_, i64>(MAX_SEQ_SQL)
             .fetch_one(pool)
             .await?;
-        *last_seq = max_seq;
+        *last_seq = Some(max_seq);
     }
+    let cur_seq = last_seq.as_mut().expect("last_seq initialized above");
 
-    let mut listener = PgListener::connect_with(pool).await?;
+    let mut listener = PgListener::connect_with(listener_pool).await?;
     listener.listen(NEWS_EVENTS_CHANNEL).await?;
 
     // Drain once after subscribing to catch rows inserted during initial connect or reconnect.
-    drain_outbox(pool, caches, sse_hub, last_seq).await?;
+    drain_outbox(pool, caches, sse_hub, cur_seq).await?;
 
     loop {
-        tokio::select! {
+        let maybe_notification = tokio::select! {
             () = shutdown.cancelled() => return Ok(()),
-            res = listener.recv() => {
-                let _notification = res?;
+            res = listener.try_recv() => res?,
+        };
+
+        match maybe_notification {
+            Some(_) => {
+                // Coalesce any buffered burst notifications into a single outbox query.
+                while listener.next_buffered().is_some() {}
+            }
+            None => {
+                tracing::info!(
+                    "Postgres LISTEN connection reconnected; draining missed outbox rows"
+                );
             }
         }
 
-        drain_outbox(pool, caches, sse_hub, last_seq).await?;
+        drain_outbox(pool, caches, sse_hub, cur_seq).await?;
     }
 }
 
@@ -101,7 +123,9 @@ async fn drain_outbox(
         .await?;
 
     for row in rows {
-        caches.invalidate_for_outbox_event(&row.event_type, &row.affected_dates);
+        caches
+            .invalidate_for_outbox_event(&row.event_type, &row.affected_dates)
+            .await;
         let payload_json = match serde_json::to_string(&row.payload) {
             Ok(json) => json,
             Err(err) => {

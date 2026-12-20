@@ -55,7 +55,6 @@ impl AppCaches {
             day_slice: Cache::builder()
                 .max_capacity(256)
                 .time_to_live(Duration::from_secs(60))
-                .support_invalidation_closures()
                 .build(),
             alerts_overlay: Cache::builder()
                 .max_capacity(128)
@@ -84,38 +83,34 @@ impl AppCaches {
         }
     }
 
-    fn evict_day_slice_sync(&self, affected_dates: &[String]) {
-        if affected_dates.is_empty() {
-            self.day_slice.invalidate_all();
-            return;
-        }
-        let dates: HashSet<String> = affected_dates.iter().cloned().collect();
-        if let Err(err) = self
-            .day_slice
-            .invalidate_entries_if(move |k, _| dates.contains(k.0.as_str()))
-        {
-            tracing::warn!(
-                error = %err,
-                "Selective day_slice cache eviction failed; invalidating all entries"
-            );
-            self.day_slice.invalidate_all();
-        }
-    }
-
     /// Selectively evict `day_slice` entries whose BST date is in `affected_dates`,
     /// or clear all entries when `affected_dates` is empty.
     ///
-    /// Runs Moka pending maintenance tasks so evicted entries are reclaimed promptly.
+    /// Iterates the bounded (<= 256) key set directly to avoid accumulating Moka
+    /// invalidation-closure predicates during idle read periods.
     pub async fn evict_day_slice(&self, affected_dates: &[String]) {
-        self.evict_day_slice_sync(affected_dates);
-        self.day_slice.run_pending_tasks().await;
+        if affected_dates.is_empty() {
+            self.day_slice.invalidate_all();
+            self.day_slice.run_pending_tasks().await;
+            return;
+        }
+        let dates: HashSet<&str> = affected_dates.iter().map(String::as_str).collect();
+        let keys: Vec<DaySliceCacheKey> = self
+            .day_slice
+            .iter()
+            .filter(|(k, _)| dates.contains(k.0.as_str()))
+            .map(|(k, _)| k.as_ref().clone())
+            .collect();
+        for key in keys {
+            self.day_slice.invalidate(&key).await;
+        }
     }
 
     /// Apply the Python `_outbox_listener_loop` invalidation matrix for a single outbox event.
     ///
     /// Moka marks invalidated entries immediately so concurrent `get` calls will never
     /// return stale values even before background maintenance removes them.
-    pub fn invalidate_for_outbox_event(&self, event_type: &str, affected_dates: &[String]) {
+    pub async fn invalidate_for_outbox_event(&self, event_type: &str, affected_dates: &[String]) {
         match event_type {
             "alert_upserted" | "alert_expired" => {
                 self.alerts_overlay.invalidate_all();
@@ -124,7 +119,7 @@ impl AppCaches {
                 self.invalidate_events_mutation();
             }
             _ => {
-                self.evict_day_slice_sync(affected_dates);
+                self.evict_day_slice(affected_dates).await;
                 self.search.invalidate_all();
                 self.facets.invalidate_all();
                 self.clusters.invalidate_all();
@@ -255,7 +250,7 @@ mod tests {
 
         // 1. alert_upserted clears only alerts_overlay.
         seed_all(&caches).await;
-        caches.invalidate_for_outbox_event("alert_upserted", &[]);
+        caches.invalidate_for_outbox_event("alert_upserted", &[]).await;
         assert!(caches.alerts_overlay.get(&alerts_key).await.is_none());
         assert!(caches.day_slice.get(&ds20).await.is_some());
         assert!(caches.day_slice.get(&ds21).await.is_some());
@@ -267,7 +262,9 @@ mod tests {
 
         // 2. developing_event_upserted clears developing_events, clusters, cluster_trace.
         seed_all(&caches).await;
-        caches.invalidate_for_outbox_event("developing_event_upserted", &["2026-12-20".to_string()]);
+        caches
+            .invalidate_for_outbox_event("developing_event_upserted", &["2026-12-20".to_string()])
+            .await;
         assert!(caches.developing_events.get(&events_key).await.is_none());
         assert!(caches.clusters.get(&clusters_key).await.is_none());
         assert!(caches.cluster_trace.get(&trace_key).await.is_none());
@@ -279,7 +276,9 @@ mod tests {
 
         // 3. cluster_upserted evicts matching day_slice dates + search, facets, clusters, cluster_trace.
         seed_all(&caches).await;
-        caches.invalidate_for_outbox_event("cluster_upserted", &["2026-12-20".to_string()]);
+        caches
+            .invalidate_for_outbox_event("cluster_upserted", &["2026-12-20".to_string()])
+            .await;
         assert!(caches.day_slice.get(&ds20).await.is_none());
         assert!(caches.day_slice.get(&ds21).await.is_some());
         assert!(caches.search.get(&search_key).await.is_none());
