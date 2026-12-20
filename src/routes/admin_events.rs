@@ -214,7 +214,7 @@ pub fn compute_spotlight_score(
         + (distinct_bst_days.clamp(0, 10) as f64) * 12.0
         + max_corroboration_index * 0.5;
     let decay = (quiet_hours - 12.0).max(0.0) * 1.5;
-    ((base + corroboration - decay).max(0.0) * 100.0).round() / 100.0
+    ((base + corroboration - decay).max(0.0) * 100.0).round_ties_even() / 100.0
 }
 
 fn non_empty_or(opt: Option<&str>, fallback: &str) -> String {

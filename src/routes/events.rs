@@ -23,6 +23,7 @@ use crate::db::repo::{
     strip_fact_attributions,
 };
 use crate::error::{ApiError, AppPath, AppQuery};
+use crate::routes::parse_bool_query_param;
 use crate::etag::{compute_etag, etag_response_from_bytes};
 use crate::models::map_contract::{
     AlertCategory, ArticleSource, DEFAULT_TIMEZONE, DevelopingEventDetail,
@@ -76,15 +77,27 @@ struct EventArticleSourceRow {
 
 #[derive(Debug, Deserialize)]
 struct ListEventsQuery {
-    #[serde(default)]
-    include_recent: bool,
-    #[serde(default = "default_events_limit")]
-    limit: i64,
+    include_recent: Option<String>,
+    limit: Option<String>,
     tier: Option<String>,
 }
 
-fn default_events_limit() -> i64 {
-    DEFAULT_EVENTS_LIMIT
+fn parse_events_limit(raw: Option<&str>) -> Result<i64, ApiError> {
+    let Some(val) = raw else {
+        return Ok(DEFAULT_EVENTS_LIMIT);
+    };
+    val.trim().parse::<i64>().map_err(|_| {
+        ApiError::invalid_parameter("Request parameter validation failed.").with_details(
+            serde_json::json!({
+                "errors": [{
+                    "type": "int_parsing",
+                    "loc": ["query", "limit"],
+                    "msg": "Input should be a valid integer",
+                    "input": val,
+                }]
+            }),
+        )
+    })
 }
 
 /// Mount public Developing Events API endpoints on an Axum router.
@@ -100,6 +113,7 @@ pub fn router() -> Router<AppState> {
 /// Select up to 3 milestone indices: root `0`, highest `(corroboration_index, idx)` in
 /// `1..count-1`, and latest `count-1`.
 pub fn select_recent_step_indices(count: usize, clusters: &[EventClusterRow]) -> Vec<usize> {
+    let count = count.min(clusters.len());
     if count <= 3 {
         return (0..count).collect();
     }
@@ -406,8 +420,11 @@ async fn list_developing_events(
     headers: HeaderMap,
     AppQuery(query): AppQuery<ListEventsQuery>,
 ) -> Result<Response, ApiError> {
-    if !(MIN_EVENTS_LIMIT..=MAX_EVENTS_LIMIT).contains(&query.limit) {
-        let (err_type, msg, ctx) = if query.limit < MIN_EVENTS_LIMIT {
+    let include_recent =
+        parse_bool_query_param(query.include_recent.as_deref(), false, "include_recent")?;
+    let limit = parse_events_limit(query.limit.as_deref())?;
+    if !(MIN_EVENTS_LIMIT..=MAX_EVENTS_LIMIT).contains(&limit) {
+        let (err_type, msg, ctx) = if limit < MIN_EVENTS_LIMIT {
             (
                 "greater_than_equal",
                 format!("Input should be greater than or equal to {MIN_EVENTS_LIMIT}"),
@@ -426,7 +443,7 @@ async fn list_developing_events(
                     "type": err_type,
                     "loc": ["query", "limit"],
                     "msg": msg,
-                    "input": query.limit.to_string(),
+                    "input": limit.to_string(),
                     "ctx": ctx,
                 }]
             })));
@@ -452,8 +469,8 @@ async fn list_developing_events(
 
     let cache_key = format!(
         "list:{}:{}:{}",
-        query.include_recent,
-        query.limit,
+        include_recent,
+        limit,
         tier_str.unwrap_or("none")
     );
     if let Some(cached) = state.caches.developing_events.get(&cache_key).await {
@@ -467,7 +484,7 @@ async fn list_developing_events(
     }
 
     let (active_events, recent_events) =
-        list_active_developing_events(&state.pool, query.include_recent, query.limit, tier_str)
+        list_active_developing_events(&state.pool, include_recent, limit, tier_str)
             .await?;
     let active_count = active_events.len();
     let mut combined_events = Vec::with_capacity(active_count + recent_events.len());

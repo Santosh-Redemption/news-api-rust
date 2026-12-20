@@ -12,9 +12,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use bytes::Bytes;
-use chrono::{Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use regex::Regex;
-use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::FromRow;
@@ -30,7 +29,7 @@ use crate::models::map_contract::{
     DEFAULT_TIMEZONE, LanguageCode, LocationPrecision, NewsCategory, NewsSearchEcho,
     NewsSearchItem, NewsSearchResponse, NewsSearchRetrievalMode, NewsSearchSort,
 };
-use crate::search::filter::{VALID_CATEGORIES, VALID_PRECISIONS};
+use crate::search::filter::{VALID_CATEGORIES, VALID_PRECISIONS, f64_to_corroboration_decimal};
 use crate::search::rrf::{SearchPreFilter, compute_rrf_scores};
 use crate::time::{bst_day_bounds, now_bst_iso, today_bst};
 
@@ -142,6 +141,13 @@ fn parse_search_date(raw: &str, field: &str, today: NaiveDate) -> Result<NaiveDa
             format!("Invalid calendar date '{raw}' for '{field}'. Expected YYYY-MM-DD."),
         )
     })?;
+    if parsed.year() < 1 {
+        return Err(invalid_date(
+            field,
+            "invalid_format",
+            format!("Invalid calendar date '{raw}' for '{field}'. Expected YYYY-MM-DD."),
+        ));
+    }
     if parsed > today {
         return Err(invalid_date(
             field,
@@ -667,9 +673,7 @@ async fn search_news_clusters(
     let (_, end_dt) = bst_day_bounds(p.to_date);
     let has_geo_filter = p.division_id.is_some() || p.district_id.is_some() || p.upazila_id.is_some();
 
-    let min_corr_dec = p
-        .min_corr_val
-        .and_then(|v| Decimal::from_str(&format!("{v}")).ok());
+    let min_corr_dec = p.min_corr_val.map(f64_to_corroboration_decimal);
 
     let pre_filter = SearchPreFilter {
         content_type: Some("news".to_owned()),

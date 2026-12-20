@@ -10,7 +10,7 @@ use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
@@ -26,6 +26,7 @@ use crate::db::repo::{
     strip_fact_attributions,
 };
 use crate::error::{ApiError, AppPath, AppQuery};
+use crate::routes::parse_bool_query_param;
 use crate::etag::{compute_etag, etag_response_from_bytes};
 use crate::models::map_contract::{
     DEFAULT_TIMEZONE, DevelopingEventStatus, DevelopingEventTier, LanguageCode, LocationPrecision,
@@ -135,23 +136,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/news/clusters/{cluster_id}/trace", get(get_cluster_trace))
 }
 
-fn parse_bool_param(raw: Option<&str>, default: bool, name: &str) -> Result<bool, ApiError> {
-    let Some(val) = raw else {
-        return Ok(default);
-    };
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return Ok(default);
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "y" | "on" | "t" => Ok(true),
-        "false" | "0" | "no" | "n" | "off" | "f" => Ok(false),
-        _ => Err(ApiError::invalid_parameter(format!(
-            "Invalid boolean value '{val}' for parameter '{name}'."
-        ))),
-    }
-}
-
 fn parse_optional_f64(raw: Option<&str>, name: &str) -> Result<Option<f64>, ApiError> {
     let Some(val) = raw else {
         return Ok(None);
@@ -241,9 +225,6 @@ fn parse_cursor_timestamp(value: Option<&Value>) -> Result<DateTime<Utc>, ApiErr
         && let Ok(dt) = DateTime::parse_from_rfc3339(&normalized)
     {
         return Ok(dt.with_timezone(&Utc));
-    }
-    if NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f").is_ok() {
-        return Err(ApiError::invalid_cursor("Invalid pagination cursor."));
     }
     Err(ApiError::invalid_cursor("Invalid pagination cursor."))
 }
@@ -590,22 +571,22 @@ async fn list_news_clusters(
     headers: HeaderMap,
     AppQuery(params): AppQuery<ListClustersQuery>,
 ) -> Result<Response, ApiError> {
-    let all_dates = parse_bool_param(params.all_dates.as_deref(), false, "all_dates")?;
-    let include_mentioned_districts = parse_bool_param(
+    let all_dates = parse_bool_query_param(params.all_dates.as_deref(), false, "all_dates")?;
+    let include_mentioned_districts = parse_bool_query_param(
         params.include_mentioned_districts.as_deref(),
         false,
         "include_mentioned_districts",
     )?;
     let exclude_national =
-        parse_bool_param(params.exclude_national.as_deref(), false, "exclude_national")?;
-    let local_only = parse_bool_param(params.local_only.as_deref(), false, "local_only")?;
-    let travel_alerts_only = parse_bool_param(
+        parse_bool_query_param(params.exclude_national.as_deref(), false, "exclude_national")?;
+    let local_only = parse_bool_query_param(params.local_only.as_deref(), false, "local_only")?;
+    let travel_alerts_only = parse_bool_query_param(
         params.travel_alerts_only.as_deref(),
         false,
         "travel_alerts_only",
     )?;
     let developing_only =
-        parse_bool_param(params.developing_only.as_deref(), false, "developing_only")?;
+        parse_bool_query_param(params.developing_only.as_deref(), false, "developing_only")?;
     let min_corroboration =
         parse_optional_f64(params.min_corroboration.as_deref(), "min_corroboration")?;
     let min_sources = parse_optional_i32(params.min_sources.as_deref(), "min_sources")?;
@@ -681,17 +662,19 @@ async fn list_news_clusters(
                 ApiError::internal("An internal server error occurred.")
             })?);
             let etag = compute_etag(&body_bytes);
-            state
-                .caches
-                .clusters
-                .insert(
-                    cache_key,
-                    CachedResponse {
-                        body: body_bytes.clone(),
-                        etag: etag.clone(),
-                    },
-                )
-                .await;
+            if params.cursor.is_none() {
+                state
+                    .caches
+                    .clusters
+                    .insert(
+                        cache_key,
+                        CachedResponse {
+                            body: body_bytes.clone(),
+                            etag: etag.clone(),
+                        },
+                    )
+                    .await;
+            }
             return Ok(etag_response_from_bytes(
                 body_bytes,
                 &headers,

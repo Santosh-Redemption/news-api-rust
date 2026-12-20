@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use regex::Regex;
 use uuid::Uuid;
 
@@ -48,6 +48,11 @@ pub fn parse_bst_date(raw: Option<&str>, default_today: bool) -> Result<Option<N
             "Invalid calendar date '{raw_val}'. Expected YYYY-MM-DD."
         ))
     })?;
+    if parsed.year() < 1 {
+        return Err(ApiError::invalid_date(format!(
+            "Invalid calendar date '{raw_val}'. Expected YYYY-MM-DD."
+        )));
+    }
     Ok(Some(parsed))
 }
 
@@ -77,9 +82,9 @@ pub fn to_epoch(dt: DateTime<Utc>) -> i64 {
     dt.timestamp()
 }
 
-/// Parse a UUID string strictly or return `400 INVALID_ID`.
+/// Parse a UUID string strictly (no surrounding whitespace) or return `400 INVALID_ID`.
 pub fn parse_uuid(raw: &str) -> Result<Uuid, ApiError> {
-    Uuid::parse_str(raw.trim()).map_err(|_| ApiError::invalid_id(format!("Invalid UUID '{raw}'.")))
+    Uuid::parse_str(raw).map_err(|_| ApiError::invalid_id(format!("Invalid UUID '{raw}'.")))
 }
 
 /// Format an optional raw ISO timestamp string (e.g. from stored evidence JSON) in BST ISO.
@@ -88,11 +93,27 @@ pub fn format_evidence_time(raw: &str) -> String {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return to_bst_iso(dt.with_timezone(&Utc));
     }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
-        let offset = bst();
-        if let Some(local) = offset.from_local_datetime(&naive).single() {
+    if raw.contains(' ') {
+        let normalized = raw.replacen(' ', "T", 1);
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&normalized) {
+            return to_bst_iso(dt.with_timezone(&Utc));
+        }
+    }
+    let offset = bst();
+    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, fmt)
+            && naive.year() >= 1
+            && let Some(local) = offset.from_local_datetime(&naive).single()
+        {
             return to_bst_iso(local.with_timezone(&Utc));
         }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        && date.year() >= 1
+        && let Some(naive) = date.and_hms_opt(0, 0, 0)
+        && let Some(local) = offset.from_local_datetime(&naive).single()
+    {
+        return to_bst_iso(local.with_timezone(&Utc));
     }
     raw.to_owned()
 }
@@ -143,6 +164,7 @@ mod tests {
         assert!(parse_bst_date(None, true).unwrap().is_some());
         assert_eq!(parse_bst_date(Some("2026-1-1"), false).unwrap_err().code, "INVALID_DATE");
         assert_eq!(parse_bst_date(Some("2026-02-30"), false).unwrap_err().code, "INVALID_DATE");
+        assert_eq!(parse_bst_date(Some("0000-01-01"), false).unwrap_err().code, "INVALID_DATE");
     }
 
     #[test]
@@ -175,5 +197,32 @@ mod tests {
     fn parses_uuid_strictly() {
         assert!(parse_uuid("550e8400-e29b-41d4-a716-446655440000").is_ok());
         assert_eq!(parse_uuid("not-a-uuid").unwrap_err().code, "INVALID_ID");
+        assert_eq!(
+            parse_uuid(" 550e8400-e29b-41d4-a716-446655440000 ")
+                .unwrap_err()
+                .code,
+            "INVALID_ID"
+        );
+    }
+
+    #[test]
+    fn formats_evidence_time_variants() {
+        assert_eq!(
+            format_evidence_time("2026-11-26 04:15:30+00:00"),
+            "2026-11-26T10:15:30+06:00"
+        );
+        assert_eq!(
+            format_evidence_time("2026-11-26T10:15:30.123456"),
+            "2026-11-26T10:15:30+06:00"
+        );
+        assert_eq!(
+            format_evidence_time("2026-11-26 10:15:30.5"),
+            "2026-11-26T10:15:30+06:00"
+        );
+        assert_eq!(
+            format_evidence_time("2026-11-26"),
+            "2026-11-26T00:00:00+06:00"
+        );
+        assert_eq!(format_evidence_time("not-a-time"), "not-a-time");
     }
 }

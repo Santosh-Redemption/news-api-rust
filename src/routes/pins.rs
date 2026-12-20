@@ -17,6 +17,7 @@ use crate::db::repo::{
     fetch_cluster_detail_by_id, hydrate_pin_details, resolve_merged_cluster_id,
 };
 use crate::error::{ApiError, AppPath, AppQuery};
+use crate::routes::parse_bool_query_param;
 use crate::etag::{build_etag_json_response, compute_etag, etag_response_from_bytes};
 use crate::models::map_contract::{
     DEFAULT_TIMEZONE, GEOJSON_FEATURE, GEOJSON_FEATURE_COLLECTION, GeoJsonPoint,
@@ -84,23 +85,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/pins/news/{cluster_id}", get(get_news_pin_detail))
 }
 
-fn parse_bool_param(raw: Option<&str>, default: bool, name: &str) -> Result<bool, ApiError> {
-    let Some(val) = raw else {
-        return Ok(default);
-    };
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return Ok(default);
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "y" | "on" | "t" => Ok(true),
-        "false" | "0" | "no" | "n" | "off" | "f" => Ok(false),
-        _ => Err(ApiError::invalid_parameter(format!(
-            "Invalid boolean value '{val}' for parameter '{name}'."
-        ))),
-    }
-}
-
 /// Return 24h BST `day_slice` GeoJSON FeatureCollection for news or active alerts overlay.
 async fn get_pins_day_slice(
     State(state): State<AppState>,
@@ -108,6 +92,10 @@ async fn get_pins_day_slice(
     AppQuery(params): AppQuery<PinsQuery>,
 ) -> Result<Response, ApiError> {
     let mode = params.mode.as_deref().unwrap_or("day_slice");
+    let travel_alerts_only =
+        parse_bool_query_param(params.travel_alerts_only.as_deref(), false, "travel_alerts_only")?;
+    let high_priority_only =
+        parse_bool_query_param(params.high_priority_only.as_deref(), true, "high_priority_only")?;
 
     if params.overlay == "alerts" {
         if mode != "day_slice" {
@@ -115,8 +103,6 @@ async fn get_pins_day_slice(
                 "Unsupported mode '{mode}'. Expected 'day_slice'."
             )));
         }
-        let high_priority_only =
-            parse_bool_param(params.high_priority_only.as_deref(), true, "high_priority_only")?;
         return crate::routes::alerts::build_alerts_overlay_response(
             &state,
             &headers,
@@ -140,8 +126,6 @@ async fn get_pins_day_slice(
         )));
     }
 
-    let travel_alerts_only =
-        parse_bool_param(params.travel_alerts_only.as_deref(), false, "travel_alerts_only")?;
     let target_date = parse_bst_date(params.date.as_deref(), true)?
         .expect("default_today=true guarantees Some");
     let date_str = target_date.format("%Y-%m-%d").to_string();
@@ -297,19 +281,24 @@ mod tests {
 
     #[test]
     fn parses_bool_query_values_and_defaults() {
-        assert!(!parse_bool_param(None, false, "travel_alerts_only").unwrap());
-        assert!(parse_bool_param(None, true, "high_priority_only").unwrap());
-        assert!(!parse_bool_param(Some("  "), false, "travel_alerts_only").unwrap());
-        assert!(parse_bool_param(Some("true"), false, "a").unwrap());
-        assert!(parse_bool_param(Some("1"), false, "a").unwrap());
-        assert!(parse_bool_param(Some("YES"), false, "a").unwrap());
-        assert!(parse_bool_param(Some("on"), false, "a").unwrap());
-        assert!(!parse_bool_param(Some("false"), true, "a").unwrap());
-        assert!(!parse_bool_param(Some("0"), true, "a").unwrap());
-        assert!(!parse_bool_param(Some("No"), true, "a").unwrap());
-        assert!(!parse_bool_param(Some("off"), true, "a").unwrap());
+        assert!(!parse_bool_query_param(None, false, "travel_alerts_only").unwrap());
+        assert!(parse_bool_query_param(None, true, "high_priority_only").unwrap());
         assert_eq!(
-            parse_bool_param(Some("maybe"), false, "flag")
+            parse_bool_query_param(Some("  "), false, "travel_alerts_only")
+                .unwrap_err()
+                .code,
+            "INVALID_PARAMETER"
+        );
+        assert!(parse_bool_query_param(Some("true"), false, "a").unwrap());
+        assert!(parse_bool_query_param(Some("1"), false, "a").unwrap());
+        assert!(parse_bool_query_param(Some("YES"), false, "a").unwrap());
+        assert!(parse_bool_query_param(Some("on"), false, "a").unwrap());
+        assert!(!parse_bool_query_param(Some("false"), true, "a").unwrap());
+        assert!(!parse_bool_query_param(Some("0"), true, "a").unwrap());
+        assert!(!parse_bool_query_param(Some("No"), true, "a").unwrap());
+        assert!(!parse_bool_query_param(Some("off"), true, "a").unwrap());
+        assert_eq!(
+            parse_bool_query_param(Some("maybe"), false, "flag")
                 .unwrap_err()
                 .code,
             "INVALID_PARAMETER"

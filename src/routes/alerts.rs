@@ -12,6 +12,7 @@ use crate::AppState;
 use crate::cache::CachedResponse;
 use crate::db::repo::{AlertRow, get_alert_by_id, list_active_alerts};
 use crate::error::{ApiError, AppPath, AppQuery};
+use crate::routes::parse_bool_query_param;
 use crate::etag::{build_etag_json_response, compute_etag, etag_response_from_bytes};
 use crate::models::alerts_api::{
     AlertCertainty, AlertDetail, AlertListResponse, AlertLocationPrecision,
@@ -32,17 +33,28 @@ const MAX_ALERTS_LIMIT: i64 = 200;
 
 #[derive(Debug, Deserialize)]
 struct ListAlertsQuery {
-    #[serde(default)]
-    high_priority_only: bool,
+    high_priority_only: Option<String>,
     district_id: Option<String>,
     category: Option<String>,
     severity: Option<String>,
-    #[serde(default = "default_alerts_limit")]
-    limit: i64,
+    limit: Option<String>,
 }
 
-fn default_alerts_limit() -> i64 {
-    DEFAULT_ALERTS_LIMIT
+fn parse_alerts_limit(raw: Option<&str>) -> Result<i64, ApiError> {
+    let Some(val) = raw else {
+        return Ok(DEFAULT_ALERTS_LIMIT);
+    };
+    let parsed = val.trim().parse::<i64>().map_err(|_| {
+        ApiError::invalid_parameter(format!(
+            "Parameter 'limit' must be an integer between {MIN_ALERTS_LIMIT} and {MAX_ALERTS_LIMIT}."
+        ))
+    })?;
+    if !(MIN_ALERTS_LIMIT..=MAX_ALERTS_LIMIT).contains(&parsed) {
+        return Err(ApiError::invalid_parameter(format!(
+            "Parameter 'limit' must be between {MIN_ALERTS_LIMIT} and {MAX_ALERTS_LIMIT}."
+        )));
+    }
+    Ok(parsed)
 }
 
 fn normalize_opt(value: Option<&str>) -> Option<String> {
@@ -250,11 +262,9 @@ async fn list_alerts(
     headers: HeaderMap,
     AppQuery(query): AppQuery<ListAlertsQuery>,
 ) -> Result<Response, ApiError> {
-    if !(MIN_ALERTS_LIMIT..=MAX_ALERTS_LIMIT).contains(&query.limit) {
-        return Err(ApiError::invalid_parameter(format!(
-            "Parameter 'limit' must be between {MIN_ALERTS_LIMIT} and {MAX_ALERTS_LIMIT}."
-        )));
-    }
+    let high_priority_only =
+        parse_bool_query_param(query.high_priority_only.as_deref(), false, "high_priority_only")?;
+    let limit = parse_alerts_limit(query.limit.as_deref())?;
 
     let (norm_district, norm_category, norm_severity) = validate_alert_filters(
         query.district_id.as_deref(),
@@ -264,12 +274,12 @@ async fn list_alerts(
 
     let rows = list_active_alerts(
         &state.pool,
-        query.high_priority_only,
+        high_priority_only,
         norm_district.as_deref(),
         norm_category.as_deref(),
         norm_severity.as_deref(),
         false,
-        query.limit,
+        limit,
     )
     .await?;
 

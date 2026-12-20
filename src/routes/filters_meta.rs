@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::cache::CachedResponse;
 use crate::error::{ApiError, AppQuery};
+use crate::routes::parse_bool_query_param;
 use crate::etag::{build_etag_json_response, compute_etag, etag_response_from_bytes};
 use crate::models::map_contract::{LanguageCode, OutletScope};
 use crate::models::portal_api::{
@@ -114,23 +115,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/news/filter-options", get(get_news_filter_options))
 }
 
-fn parse_bool_param(raw: Option<&str>, default: bool, name: &str) -> Result<bool, ApiError> {
-    let Some(val) = raw else {
-        return Ok(default);
-    };
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return Ok(default);
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "y" | "on" | "t" => Ok(true),
-        "false" | "0" | "no" | "n" | "off" | "f" => Ok(false),
-        _ => Err(ApiError::invalid_parameter(format!(
-            "Invalid boolean value '{val}' for parameter '{name}'."
-        ))),
-    }
-}
-
 fn parse_optional_f64(raw: Option<&str>, name: &str) -> Result<Option<f64>, ApiError> {
     let Some(val) = raw else {
         return Ok(None);
@@ -215,22 +199,22 @@ async fn get_news_facets(
     headers: HeaderMap,
     AppQuery(params): AppQuery<FacetsQuery>,
 ) -> Result<Response, ApiError> {
-    let all_dates = parse_bool_param(params.all_dates.as_deref(), false, "all_dates")?;
-    let include_mentioned_districts = parse_bool_param(
+    let all_dates = parse_bool_query_param(params.all_dates.as_deref(), false, "all_dates")?;
+    let include_mentioned_districts = parse_bool_query_param(
         params.include_mentioned_districts.as_deref(),
         false,
         "include_mentioned_districts",
     )?;
     let exclude_national =
-        parse_bool_param(params.exclude_national.as_deref(), false, "exclude_national")?;
-    let local_only = parse_bool_param(params.local_only.as_deref(), false, "local_only")?;
-    let travel_alerts_only = parse_bool_param(
+        parse_bool_query_param(params.exclude_national.as_deref(), false, "exclude_national")?;
+    let local_only = parse_bool_query_param(params.local_only.as_deref(), false, "local_only")?;
+    let travel_alerts_only = parse_bool_query_param(
         params.travel_alerts_only.as_deref(),
         false,
         "travel_alerts_only",
     )?;
     let developing_only =
-        parse_bool_param(params.developing_only.as_deref(), false, "developing_only")?;
+        parse_bool_query_param(params.developing_only.as_deref(), false, "developing_only")?;
     let min_corroboration =
         parse_optional_f64(params.min_corroboration.as_deref(), "min_corroboration")?;
     let min_sources = parse_optional_i32(params.min_sources.as_deref(), "min_sources")?;
@@ -531,9 +515,9 @@ async fn get_news_filter_options(
     AppQuery(params): AppQuery<FilterOptionsQuery>,
 ) -> Result<Response, ApiError> {
     let include_outlets =
-        parse_bool_param(params.include_outlets.as_deref(), true, "include_outlets")?;
+        parse_bool_query_param(params.include_outlets.as_deref(), true, "include_outlets")?;
     let include_upazilas =
-        parse_bool_param(params.include_upazilas.as_deref(), false, "include_upazilas")?;
+        parse_bool_query_param(params.include_upazilas.as_deref(), false, "include_upazilas")?;
 
     let clean_district = params
         .district_id
@@ -652,12 +636,18 @@ mod tests {
 
     #[test]
     fn parses_bool_defaults_and_rejects_invalid() {
-        assert!(parse_bool_param(None, true, "include_outlets").unwrap());
-        assert!(!parse_bool_param(None, false, "include_upazilas").unwrap());
-        assert!(parse_bool_param(Some("1"), false, "a").unwrap());
-        assert!(!parse_bool_param(Some("0"), true, "a").unwrap());
+        assert!(parse_bool_query_param(None, true, "include_outlets").unwrap());
+        assert!(!parse_bool_query_param(None, false, "include_upazilas").unwrap());
+        assert!(parse_bool_query_param(Some("1"), false, "a").unwrap());
+        assert!(!parse_bool_query_param(Some("0"), true, "a").unwrap());
         assert_eq!(
-            parse_bool_param(Some("invalid"), false, "a")
+            parse_bool_query_param(Some(""), true, "include_outlets")
+                .unwrap_err()
+                .code,
+            "INVALID_PARAMETER"
+        );
+        assert_eq!(
+            parse_bool_query_param(Some("invalid"), false, "a")
                 .unwrap_err()
                 .code,
             "INVALID_PARAMETER"

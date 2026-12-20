@@ -3,7 +3,6 @@
 //! 1:1 port of `News/backend/app/api/filter_query.py`.
 
 use std::collections::HashSet;
-use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
@@ -190,6 +189,22 @@ fn trim_non_empty(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Convert a validated finite non-negative `f64` corroboration threshold into a `Decimal`.
+///
+/// Positive values smaller than `Decimal`'s 28-digit scale (e.g. `1e-29`) clamp to the
+/// smallest positive `Decimal` (`1e-28`) so `corroboration_index >= $1` still excludes `0.00`.
+pub fn f64_to_corroboration_decimal(v: f64) -> Decimal {
+    if v <= 0.0 {
+        return Decimal::ZERO;
+    }
+    if let Some(dec) = Decimal::from_f64_retain(v)
+        && !dec.is_zero()
+    {
+        return dec.normalize();
+    }
+    Decimal::new(1, 28)
+}
+
 fn parse_min_corroboration(raw: Option<f64>) -> Result<Option<Decimal>, ApiError> {
     let Some(val) = raw else {
         return Ok(None);
@@ -199,12 +214,7 @@ fn parse_min_corroboration(raw: Option<f64>) -> Result<Option<Decimal>, ApiError
             "Parameter 'min_corroboration' must be a finite number between 0 and 100.",
         ));
     }
-    let dec = Decimal::from_str(&format!("{val}")).map_err(|_| {
-        ApiError::invalid_parameter(
-            "Parameter 'min_corroboration' must be a finite number between 0 and 100.",
-        )
-    })?;
-    Ok(Some(dec.normalize()))
+    Ok(Some(f64_to_corroboration_decimal(val)))
 }
 
 /// Validate and normalize raw query parameters into `ParsedClusterFilters`.
@@ -438,9 +448,9 @@ pub fn push_cluster_conditions(
         if parsed.include_mentioned_districts {
             qb.push(format!("({alias}.district_id = "));
             qb.push_bind(dist_id.clone());
-            qb.push(" OR ");
+            qb.push(format!(" OR {alias}.mentioned_district_ids @> ARRAY["));
             qb.push_bind(dist_id.clone());
-            qb.push(format!(" = ANY({alias}.mentioned_district_ids))"));
+            qb.push("]::text[])");
         } else {
             qb.push(format!("{alias}.district_id = "));
             qb.push_bind(dist_id.clone());
@@ -544,8 +554,9 @@ pub fn push_cluster_conditions(
                 "{alias}.cluster_languages @> ARRAY['bn','en']::text[]"
             ));
         } else {
+            qb.push(format!("{alias}.cluster_languages @> ARRAY["));
             qb.push_bind(lang.clone());
-            qb.push(format!(" = ANY({alias}.cluster_languages)"));
+            qb.push("]::text[]");
         }
     }
 
@@ -594,6 +605,7 @@ pub fn to_search_pre_filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     fn default_parse() -> ParsedClusterFilters {
         parse_cluster_filters(
@@ -635,6 +647,12 @@ mod tests {
         assert_eq!(parsed.categories, vec!["crime", "civic"]);
         assert_eq!(parsed.content_types, vec!["news", "opinion"]);
         assert_eq!(parsed.min_corroboration, Some(Decimal::from_str("75.5").unwrap()));
+        assert_eq!(f64_to_corroboration_decimal(0.0), Decimal::ZERO);
+        assert_eq!(
+            f64_to_corroboration_decimal(75.5),
+            Decimal::from_str("75.5").unwrap()
+        );
+        assert!(f64_to_corroboration_decimal(1e-29) > Decimal::ZERO);
         assert_eq!(parsed.min_sources, Some(2));
         assert_eq!(parsed.coverage_scope.as_deref(), Some("local_only"));
         assert_eq!(parsed.language.as_deref(), Some("bilingual"));
