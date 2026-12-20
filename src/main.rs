@@ -1,5 +1,5 @@
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -14,11 +14,14 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> ExitCode {
     if std::env::args().any(|arg| arg == "--healthcheck") {
+        let _ = dotenvy::dotenv();
+        let host = std::env::var("HOST").ok();
         let port = std::env::var("PORT")
             .ok()
             .and_then(|v| v.trim().parse::<u16>().ok())
             .unwrap_or(8000);
-        return if run_healthcheck(port) {
+        let probe_addr = healthcheck_probe_addr(host.as_deref(), port);
+        return if run_healthcheck(probe_addr) {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -64,7 +67,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let bind_addr: SocketAddr = match format!("{}:{}", settings.host, settings.port).parse() {
+    let bind_addr: SocketAddr = match parse_bind_addr(&settings.host, settings.port) {
         Ok(addr) => addr,
         Err(err) => {
             tracing::error!(error = %err, "Invalid HOST/PORT bind address");
@@ -141,8 +144,38 @@ async fn shutdown_signal(token: CancellationToken) {
     }
 }
 
-fn run_healthcheck(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn parse_bind_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let cleaned = strip_ipv6_brackets(host.trim());
+    let ip: IpAddr = cleaned
+        .parse()
+        .map_err(|e| format!("Invalid HOST '{host}': {e}"))?;
+    Ok(SocketAddr::new(ip, port))
+}
+
+fn healthcheck_probe_addr(host: Option<&str>, port: u16) -> SocketAddr {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    };
+    if raw == "0.0.0.0" || raw == "*" {
+        return SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    }
+    let cleaned = strip_ipv6_brackets(raw);
+    if cleaned == "::" {
+        return SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+    }
+    match cleaned.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, port),
+        Err(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+    }
+}
+
+fn run_healthcheck(addr: SocketAddr) -> bool {
     let timeout = Duration::from_secs(5);
     let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
         Ok(s) => s,
@@ -150,15 +183,82 @@ fn run_healthcheck(port: u16) -> bool {
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let host_header = if addr.is_ipv6() {
+        format!("[{}]:{}", addr.ip(), addr.port())
+    } else {
+        format!("{}:{}", addr.ip(), addr.port())
+    };
+    let req = format!("GET /health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
     let mut buf = [0u8; 256];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return false,
-    };
-    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    let mut total = 0usize;
+    while total < buf.len() {
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].windows(2).any(|w| w == b"\r\n") {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    let head = std::str::from_utf8(&buf[..total]).unwrap_or("");
     head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ipv4_and_ipv6_bind_addresses() {
+        assert_eq!(
+            parse_bind_addr("0.0.0.0", 8000).unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8000)
+        );
+        assert_eq!(
+            parse_bind_addr("::", 8000).unwrap(),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8000)
+        );
+        assert_eq!(
+            parse_bind_addr("::1", 8001).unwrap(),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8001)
+        );
+        assert_eq!(
+            parse_bind_addr("[::1]", 8002).unwrap(),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8002)
+        );
+    }
+
+    #[test]
+    fn resolves_healthcheck_probe_addresses() {
+        assert_eq!(
+            healthcheck_probe_addr(None, 8000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8000)
+        );
+        assert_eq!(
+            healthcheck_probe_addr(Some("0.0.0.0"), 8000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8000)
+        );
+        assert_eq!(
+            healthcheck_probe_addr(Some("::"), 8000),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8000)
+        );
+        assert_eq!(
+            healthcheck_probe_addr(Some("[::]"), 8000),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8000)
+        );
+        assert_eq!(
+            healthcheck_probe_addr(Some("10.0.0.5"), 9000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 9000)
+        );
+    }
 }
