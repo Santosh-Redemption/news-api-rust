@@ -48,7 +48,7 @@ jobs:
           tags: |
             ghcr.io/${{ steps.owner.outputs.value }}/news-api-rust:latest
             ghcr.io/${{ steps.owner.outputs.value }}/news-api-rust:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=news-api-rust
+          cache-to: type=gha,mode=max,scope=news-api-rust
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}

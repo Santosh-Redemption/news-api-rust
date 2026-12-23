@@ -61,17 +61,18 @@ python3 scripts/parity_diff.py \
   --admin-key parity-test-secret
 ```
 
-Last verified run: **`56 passed, 0 diffs`** (`cargo test`: **73 unit + 7 integration passed, 0 warnings**).
+Last verified run: **`56 passed, 0 diffs`** (`cargo test`: **96 passed, 0 warnings** — 84 unit + 12 integration).
 
 ## Measured Memory Footprint
 
-Measured immediately after the 56-case live parity sweep against local ParadeDB (`localhost:5433`):
+Measured during the cutover parity sweep (local ParadeDB `localhost:5433`) and live Azure `vm-api` (`Standard_B2ats_v2`, 1 GiB RAM):
 
 | Server | Warm RSS | Notes |
 | --- | --- | --- |
-| Python FastAPI (`uvicorn --workers 1`) | `128.6 MiB` (`131728 KiB`) | Local parity run |
-| `news-api-rust` (release binary) | `15.1 MiB` (`15464 KiB`) | **8.5x reduction** (target: `< 50 MiB`) |
-| `news-api-rust` (Docker container) | `2.7 MiB` (`2.711MiB`) | After `/health` + `/api/v1/pins`; image `151.79 MiB` (`debian:bookworm-slim` + `ca-certificates`) |
+| Python FastAPI (local, `uvicorn --workers 1`) | `134.43 MiB` (`137656 KiB`) | Local parity run |
+| `news-api-rust` (local, release binary) | `14.98 MiB` (`15336 KiB`) | **9.0x reduction** (target: `< 50 MiB`) |
+| Python FastAPI (Azure `vm-api`) | `286 MiB` (`32.24%` of `887.1 MiB`) | Pre-cutover live container |
+| `news-api-rust` (Azure `vm-api`) | `16.29 MiB` boot / `22.94 MiB` post-smoke (`2.59%`) | **12.5x reduction** live at `https://api.aparajeyobangla.live` |
 
 ## Docker Build & Run
 
@@ -84,23 +85,19 @@ docker run --rm -p 8000:8000 \
   news-api-rust:local
 ```
 
-## Azure `vm-api` Cutover & Rollback
+## Azure `vm-api` Deployment & Rollback
 
-On Azure `vm-api` (`Standard_B2ats_v2`, 1 GiB RAM behind Caddy):
+Live on Azure `vm-api` (`Standard_B2ats_v2`, 1 GiB RAM behind Caddy at `https://api.aparajeyobangla.live`) running `ghcr.io/santosh-redemption/news-api-rust:latest`:
 
-1. Keep `News/deploy/azure/api/Caddyfile` (`flush_interval -1`) and `.env` **unchanged** — `news-api-rust` natively normalizes `postgresql+asyncpg://` and `?ssl=require`.
-2. In `News/deploy/azure/api/docker-compose.yml`, update the `api` service:
-   - Change `image:` to `ghcr.io/<owner>/news-api-rust:<sha-or-latest>`.
-   - Replace the Python `healthcheck.test` with:
-     ```yaml
-     test: ["CMD", "/app/news_api", "--healthcheck"]
-     ```
-     (The minimal Debian image intentionally omits Python and `curl`.)
-3. Deploy and smoke test over TLS:
+1. `News/deploy/azure/api/Caddyfile` (`flush_interval -1`) and `.env` stay **unchanged** — `news-api-rust` natively normalizes `postgresql+asyncpg://` and `?ssl=require`.
+2. `News/deploy/azure/api/docker-compose.yml` uses:
+   - `image: ghcr.io/santosh-redemption/news-api-rust:latest`
+   - `test: ["CMD", "/app/news_api", "--healthcheck"]` (the minimal Debian image intentionally omits Python and `curl`).
+3. Update and smoke test over TLS:
    ```bash
    docker compose pull api && docker compose up -d api
    curl -fsS https://api.aparajeyobangla.live/health
    curl -fsS "https://api.aparajeyobangla.live/api/v1/pins?overlay=news&mode=day_slice" | head -c 200
    curl -N --max-time 3 "https://api.aparajeyobangla.live/api/v1/events/stream"
    ```
-4. **Rollback**: Revert `image:` back to `ghcr.io/santosh-redemption/news-api:latest` (and restore the Python `healthcheck.test`), then run `docker compose up -d api`. No database migrations or worker changes are needed.
+4. **Rollback**: `/opt/news-api/docker-compose.yml.py-backup` is preserved on `vm-api`. Restore it (`cp docker-compose.yml.py-backup docker-compose.yml && docker compose up -d api`) to revert to `ghcr.io/santosh-redemption/news-api:latest`. No database migrations or worker changes are needed.

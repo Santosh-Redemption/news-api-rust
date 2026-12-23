@@ -1,24 +1,20 @@
 # syntax=docker/dockerfile:1
 
-FROM --platform=linux/amd64 rust:1-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 WORKDIR /app
 
-# Dependency cache layer
+# Build with persistent BuildKit caches for cargo registry, git deps, and target dir
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src \
-    && echo "pub fn _placeholder() {}" > src/lib.rs \
-    && echo "fn main() {}" > src/main.rs \
-    && cargo build --release --locked --bin news_api \
-    && rm -rf src
-
-# Build real application
 COPY src ./src
-RUN touch src/lib.rs src/main.rs \
-    && cargo build --release --locked --bin news_api \
-    && strip /app/target/release/news_api
+RUN --mount=type=cache,id=news-api-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=news-api-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=news-api-target,target=/app/target \
+    cargo build --release --locked --bin news_api \
+    && cp /app/target/release/news_api /app/news_api \
+    && strip /app/news_api
 
-FROM --platform=linux/amd64 debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
@@ -26,7 +22,7 @@ RUN apt-get update \
     && useradd --create-home --shell /bin/sh appuser
 
 WORKDIR /app
-COPY --from=builder /app/target/release/news_api /app/news_api
+COPY --from=builder /app/news_api /app/news_api
 RUN chown appuser:appuser /app/news_api
 
 USER appuser
