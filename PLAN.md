@@ -1,4 +1,4 @@
-# Rust Rewrite Plan: `news_api-rust`
+# Rust Rewrite Plan: `news-api-rust`
 
 Strict 1:1 drop-in rewrite of the Python FastAPI News Intelligence & Map Contract HTTP/SSE server (`News/backend/app/main.py` + `app/api/*`) in Rust.
 
@@ -25,7 +25,7 @@ The existing Python backend splits cleanly into two independent runtimes sharing
 
 ### Rewrite Scope
 
-- Create a standalone Rust crate at `/home/bad/Documents/Labs/Hackathon/news_api-rust`.
+- Create a standalone Rust crate at `/home/bad/Documents/Labs/Hackathon/news-api-rust`.
 - Rewrite **only the HTTP + SSE API server** (all 15 routes, Postgres `LISTEN news_events` + 7 bounded TTL caches, SSE fan-out hub, and `ADMIN_API_KEY`-gated admin overrides).
 - **Strict 1:1 drop-in contract compatibility**: identical HTTP paths, query/path/body/header parameters, validation rules, JSON schemas (including conditional field omissions), `ApiErrorResponse` error envelopes and codes, `ETag`/`304`, `Cache-Control`, `X-Query-Time`, CORS headers, `Asia/Dhaka` (`+06:00`) timestamps, and SSE framing/replay/heartbeats. Neither `News/portal` nor `aparajeyo-bangla` should require any client changes.
 - Keep `News/backend`'s Python worker and Alembic migrations completely untouched on the shared database.
@@ -342,10 +342,10 @@ All crate versions below were verified against crates.io on 2026-12-21. Note tha
 | Cancellation | `tokio-util = "0.7.20"` | Clean shutdown of `PgListener` and SSE tasks |
 | Testing (dev) | `reqwest = "0.13.5"` | Integration tests and live HTTP/SSE checks |
 
-### 3.2 Directory Layout (`/home/bad/Documents/Labs/Hackathon/news_api-rust`)
+### 3.2 Directory Layout (`/home/bad/Documents/Labs/Hackathon/news-api-rust`)
 
 ```text
-news_api-rust/
+news-api-rust/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── Dockerfile
@@ -518,7 +518,7 @@ All 7 bounded caches use `moka::future::Cache<K, (Bytes, HeaderValue)>` storing 
   - Multi-stage `linux/amd64` `Dockerfile` (builder using `rust:1.99-bookworm` or `rust:1-bookworm` >= 1.94 for `sqlx 0.9.1` MSRV, minimal `debian:bookworm-slim` runtime with non-root user, `ca-certificates`, `HEALTHCHECK` using `/app/news_api --healthcheck`).
   - `.env.example` documenting all required/optional environment variables.
   - `.github/workflows/publish-api-image.yml` building and pushing `linux/amd64` image to GHCR.
-  - Live side-by-side `scripts/parity_diff.py` comparing Python FastAPI vs `news_api-rust` across all 15 routes, error cases, ETag/304, CORS, and SSE streams.
+  - Live side-by-side `scripts/parity_diff.py` comparing Python FastAPI vs `news-api-rust` across all 15 routes, error cases, ETag/304, CORS, and SSE streams.
   - Azure `vm-api` cutover & rollback notes in `README.md` (swap image tag behind Caddy, zero DB/worker changes).
 - **Gate**: All Rust unit/integration tests pass, `parity_diff.py` reports zero diffs on all 15 routes, `docker build --platform linux/amd64` succeeds, container RSS verified comfortably below Python's `88.8 MiB` baseline.
 
@@ -540,7 +540,7 @@ All 7 bounded caches use `moka::future::Cache<K, (Bytes, HeaderValue)>` storing 
    - Verifies exact equality with `News/../master_plan/contracts/news_map/mocks/` fixtures (using the same mock-date isolation pattern as `test_contract_parity.py`).
    - Exercises BM25 + `pg_trgm` + Gazetteer/Outlet RRF, punctuation-only `SAVEPOINT` fallback, merge redirects, admin auth/overrides/alert retirement, and SSE replay/live delivery.
 3. **Layer 3 — Side-by-Side Live Diff (`scripts/parity_diff.py`)**:
-   - Launches/targets Python FastAPI (`:8001`) and `news_api-rust` (`:8002`) against the same ParadeDB instance.
+   - Launches/targets Python FastAPI (`:8001`) and `news-api-rust` (`:8002`) against the same ParadeDB instance.
    - Sends identical requests covering all 15 endpoints, `If-None-Match` -> `304`, CORS preflight, validation/404/401/503 errors, admin POST/PATCH (on throwaway test rows), and SSE frames.
    - Asserts matching HTTP status, required headers (`ETag`, `Cache-Control`, `Access-Control-*`, `X-Query-Time` format), and deep JSON equality (key sets, types, array ordering, values).
 4. **Production Cutover Gates**:
@@ -554,7 +554,7 @@ All 7 bounded caches use `moka::future::Cache<K, (Bytes, HeaderValue)>` storing 
 
 ## 7. Linear Workflow (`AparajeyoBangla` / `APA`)
 
-Development of `news_api-rust` is tracked in Linear under team **AparajeyoBangla (`APA`)**, project **`news_api-rust`**:
+Development of `news-api-rust` is tracked in Linear under team **AparajeyoBangla (`APA`)**, project **`news-api-rust`**:
 
 - **Structure**: 7 Project Milestones (Phases 1–7), 1 Project Document mirroring this `PLAN.md`, and 19 granular dependency-linked issues (`isBlockedBy` chains across milestones).
 - **Workflow Convention**:

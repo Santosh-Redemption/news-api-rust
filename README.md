@@ -1,4 +1,4 @@
-# news_api-rust
+# news-api-rust
 
 Strict 1:1 drop-in Rust rewrite of the Python FastAPI News Intelligence & Map Contract HTTP/SSE API server (`News/backend/app/main.py` and `app/api/*`).
 
@@ -70,8 +70,8 @@ Measured immediately after the 56-case live parity sweep against local ParadeDB 
 | Server | Warm RSS | Notes |
 | --- | --- | --- |
 | Python FastAPI (`uvicorn --workers 1`) | `128.6 MiB` (`131728 KiB`) | Local parity run |
-| `news_api-rust` (release binary) | `15.1 MiB` (`15464 KiB`) | **8.5x reduction** (target: `< 50 MiB`) |
-| `news_api-rust` (Docker container) | `2.7 MiB` (`2.711MiB`) | After `/health` + `/api/v1/pins`; image `151.79 MiB` (`debian:bookworm-slim` + `ca-certificates`) |
+| `news-api-rust` (release binary) | `15.1 MiB` (`15464 KiB`) | **8.5x reduction** (target: `< 50 MiB`) |
+| `news-api-rust` (Docker container) | `2.7 MiB` (`2.711MiB`) | After `/health` + `/api/v1/pins`; image `151.79 MiB` (`debian:bookworm-slim` + `ca-certificates`) |
 
 ## Docker Build & Run
 
@@ -88,7 +88,7 @@ docker run --rm -p 8000:8000 \
 
 On Azure `vm-api` (`Standard_B2ats_v2`, 1 GiB RAM behind Caddy):
 
-1. Keep `News/deploy/azure/api/Caddyfile` (`flush_interval -1`) and `.env` **unchanged** — `news_api-rust` natively normalizes `postgresql+asyncpg://` and `?ssl=require`.
+1. Keep `News/deploy/azure/api/Caddyfile` (`flush_interval -1`) and `.env` **unchanged** — `news-api-rust` natively normalizes `postgresql+asyncpg://` and `?ssl=require`.
 2. In `News/deploy/azure/api/docker-compose.yml`, update the `api` service:
    - Change `image:` to `ghcr.io/<owner>/news-api-rust:<sha-or-latest>`.
    - Replace the Python `healthcheck.test` with:

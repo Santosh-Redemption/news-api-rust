@@ -94,7 +94,7 @@ async fn main() -> ExitCode {
     );
 
     let app = build_app(state);
-    tracing::info!(addr = %bind_addr, "news_api-rust listening");
+    tracing::info!(addr = %bind_addr, "news-api-rust listening");
 
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown_token.clone()))

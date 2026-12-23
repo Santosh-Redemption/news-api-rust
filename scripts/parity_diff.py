@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Side-by-side live parity diff runner: Python FastAPI vs news_api-rust.
+"""Side-by-side live parity diff runner: Python FastAPI vs news-api-rust.
 
 Uses Python 3 stdlib only (no third-party dependencies).
 Compares HTTP status, required headers, JSON key sets/types/order/values,
