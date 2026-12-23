@@ -735,7 +735,7 @@ async fn search_news_clusters(
                 .await?;
 
         items.reserve(top_rows.len());
-        for (row, detail) in top_rows.iter().zip(details.into_iter()) {
+        for (row, detail) in top_rows.iter().zip(details) {
             let cluster_languages =
                 resolve_cluster_languages(&row.cluster_languages, &detail.sources);
             let fact_attributions = if p.inc_claims {
@@ -1135,7 +1135,7 @@ mod tests {
         assert_eq!(
             resolve_cluster_languages(
                 &["en".to_owned(), "fr".to_owned(), "bn".to_owned(), "en".to_owned()],
-                &[src_en.clone()],
+                std::slice::from_ref(&src_en),
             ),
             vec![LanguageCode::Bn, LanguageCode::En]
         );

@@ -17,8 +17,10 @@ fn url_with_query(base: &str, path: &str, params: &[(&str, &str)]) -> String {
 }
 
 async fn spawn_test_server(admin_api_key: Option<&str>) -> (String, PgPool) {
-    let mut settings = Settings::default();
-    settings.admin_api_key = admin_api_key.unwrap_or_default().to_owned();
+    let settings = Settings {
+        admin_api_key: admin_api_key.unwrap_or_default().to_owned(),
+        ..Default::default()
+    };
     let pool = create_pool(&settings)
         .await
         .expect("local ParadeDB must be running on localhost:5433");

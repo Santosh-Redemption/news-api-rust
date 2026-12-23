@@ -292,11 +292,14 @@ pub fn parse_cluster_filters(
     })
 }
 
+/// Inclusive UTC start, exclusive UTC end, and echoed BST date label.
+pub type DateBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>, String);
+
 /// Resolve inclusive BST start / exclusive end UTC instants and response echo date string.
 pub fn resolve_date_bounds(
     parsed: &ParsedClusterFilters,
     today: NaiveDate,
-) -> Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>, String), ApiError> {
+) -> Result<DateBounds, ApiError> {
     if parsed.date.is_some() && (parsed.date_from.is_some() || parsed.date_to.is_some()) {
         return Err(ApiError::invalid_parameter(
             "Cannot combine 'date' with 'from'/'to'.",

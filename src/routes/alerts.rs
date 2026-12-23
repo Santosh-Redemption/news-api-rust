@@ -71,12 +71,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/alerts/{alert_id}", get(get_alert_detail))
 }
 
+/// Normalized `(district_id, category, severity)` alert filter values.
+pub type NormalizedAlertFilters = (Option<String>, Option<String>, Option<String>);
+
 /// Normalize and validate alert query filters, returning HTTP 400 on invalid enums.
 pub fn validate_alert_filters(
     district_id: Option<&str>,
     category: Option<&str>,
     severity: Option<&str>,
-) -> Result<(Option<String>, Option<String>, Option<String>), ApiError> {
+) -> Result<NormalizedAlertFilters, ApiError> {
     let norm_district = normalize_opt(district_id);
     let norm_category = normalize_opt(category);
     let norm_severity = normalize_opt(severity);
