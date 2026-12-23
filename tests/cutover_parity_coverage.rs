@@ -175,37 +175,38 @@ async fn opinion_excluded_from_pins_and_national_banner() {
         .unwrap()
         .with_timezone(&Utc);
     let empty_fa = json!([]);
-
-    insert_cluster(
-        &pool,
-        &ClusterFixture {
-            id: loc_opinion_id,
-            district_id: Some("BD3026"),
-            location_precision: "District-wide",
-            content_type: "opinion",
-            event_time: loc_time,
-            developing_event_id: None,
-            lon_lat: Some((90.4125, 23.8103)),
-            fact_attributions: &empty_fa,
-        },
-    )
-    .await;
-    insert_cluster(
-        &pool,
-        &ClusterFixture {
-            id: nat_opinion_id,
-            district_id: None,
-            location_precision: "National",
-            content_type: "opinion",
-            event_time: nat_time,
-            developing_event_id: None,
-            lon_lat: None,
-            fact_attributions: &empty_fa,
-        },
-    )
-    .await;
+    let pool_task = pool.clone();
 
     let outcome = tokio::spawn(async move {
+        insert_cluster(
+            &pool_task,
+            &ClusterFixture {
+                id: loc_opinion_id,
+                district_id: Some("BD3026"),
+                location_precision: "District-wide",
+                content_type: "opinion",
+                event_time: loc_time,
+                developing_event_id: None,
+                lon_lat: Some((90.4125, 23.8103)),
+                fact_attributions: &empty_fa,
+            },
+        )
+        .await;
+        insert_cluster(
+            &pool_task,
+            &ClusterFixture {
+                id: nat_opinion_id,
+                district_id: None,
+                location_precision: "National",
+                content_type: "opinion",
+                event_time: nat_time,
+                developing_event_id: None,
+                lon_lat: None,
+                fact_attributions: &empty_fa,
+            },
+        )
+        .await;
+
         let client = Client::new();
 
         // Day-slice pins must exclude opinion clusters.
@@ -306,67 +307,67 @@ async fn admin_force_retire_expires_incident_alert_and_emits_outbox() {
     let alert_id = Uuid::new_v4();
     let now = Utc::now();
     let external_id = format!("event:{ev_id}");
-
-    sqlx::query(
-        r#"
-        INSERT INTO developing_events (
-            id, status, sensitivity_tier, primary_category,
-            title_en, title_bn, situation_summary_en, situation_summary_bn,
-            primary_district_id, started_at, last_development_at
-        )
-        VALUES (
-            $1, 'developing', 'trending', 'civic',
-            'Cutover Force Retire Event', 'কাটওভার ইভেন্ট',
-            'Summary EN', 'সারাংশ বাংলা',
-            'BD3026', $2, $2
-        )
-        "#,
-    )
-    .bind(ev_id)
-    .bind(now)
-    .execute(&pool)
-    .await
-    .expect("insert fixture developing_event");
-
-    let empty_fa = json!([]);
-    insert_cluster(
-        &pool,
-        &ClusterFixture {
-            id: cluster_id,
-            district_id: None,
-            location_precision: "National",
-            content_type: "news",
-            event_time: now,
-            developing_event_id: Some(ev_id),
-            lon_lat: None,
-            fact_attributions: &empty_fa,
-        },
-    )
-    .await;
-
-    sqlx::query(
-        r#"
-        INSERT INTO alerts (
-            id, source_id, external_id, alert_category, severity, urgency, certainty,
-            is_high_priority, headline_en, headline_bn, summary_en, summary_bn,
-            location_precision, issued_at, is_active
-        )
-        VALUES (
-            $1, 'news-incident-alerts', $2, 'multi_hazard', 'severe', 'immediate', 'observed',
-            TRUE, 'Incident Alert EN', 'সতর্কতা বাংলা', 'Alert summary EN', 'সতর্কতা সারাংশ',
-            'National', $3, TRUE
-        )
-        "#,
-    )
-    .bind(alert_id)
-    .bind(&external_id)
-    .bind(now)
-    .execute(&pool)
-    .await
-    .expect("insert fixture alert");
-
     let pool_assert = pool.clone();
+
     let outcome = tokio::spawn(async move {
+        sqlx::query(
+            r#"
+            INSERT INTO developing_events (
+                id, status, sensitivity_tier, primary_category,
+                title_en, title_bn, situation_summary_en, situation_summary_bn,
+                primary_district_id, started_at, last_development_at
+            )
+            VALUES (
+                $1, 'developing', 'trending', 'civic',
+                'Cutover Force Retire Event', 'কাটওভার ইভেন্ট',
+                'Summary EN', 'সারাংশ বাংলা',
+                'BD3026', $2, $2
+            )
+            "#,
+        )
+        .bind(ev_id)
+        .bind(now)
+        .execute(&pool_assert)
+        .await
+        .expect("insert fixture developing_event");
+
+        let empty_fa = json!([]);
+        insert_cluster(
+            &pool_assert,
+            &ClusterFixture {
+                id: cluster_id,
+                district_id: None,
+                location_precision: "National",
+                content_type: "news",
+                event_time: now,
+                developing_event_id: Some(ev_id),
+                lon_lat: None,
+                fact_attributions: &empty_fa,
+            },
+        )
+        .await;
+
+        sqlx::query(
+            r#"
+            INSERT INTO alerts (
+                id, source_id, external_id, alert_category, severity, urgency, certainty,
+                is_high_priority, headline_en, headline_bn, summary_en, summary_bn,
+                location_precision, issued_at, is_active
+            )
+            VALUES (
+                $1, 'news-incident-alerts', $2, 'multi_hazard', 'severe', 'immediate', 'observed',
+                TRUE, 'Incident Alert EN', 'সতর্কতা বাংলা', 'Alert summary EN', 'সতর্কতা সারাংশ',
+                'National', $3, TRUE
+            )
+            "#,
+        )
+        .bind(alert_id)
+        .bind(&external_id)
+        .bind(now)
+        .execute(&pool_assert)
+        .await
+        .expect("insert fixture alert");
+
         let client = Client::new();
         let resp = client
             .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
@@ -645,31 +646,32 @@ async fn cluster_merge_redirect_and_trace_verbatim_bangla_quotes() {
         }
     ]);
 
-    insert_cluster(
-        &pool,
-        &ClusterFixture {
-            id: surv_id,
-            district_id: Some("BD3026"),
-            location_precision: "District-wide",
-            content_type: "news",
-            event_time,
-            developing_event_id: None,
-            lon_lat: Some((90.4125, 23.8103)),
-            fact_attributions: &fact_attributions,
-        },
-    )
-    .await;
-
-    sqlx::query(
-        "INSERT INTO cluster_merges (absorbed_cluster_id, survivor_cluster_id) VALUES ($1, $2)",
-    )
-    .bind(merged_id)
-    .bind(surv_id)
-    .execute(&pool)
-    .await
-    .expect("insert fixture cluster_merges");
-
+    let pool_task = pool.clone();
     let outcome = tokio::spawn(async move {
+        insert_cluster(
+            &pool_task,
+            &ClusterFixture {
+                id: surv_id,
+                district_id: Some("BD3026"),
+                location_precision: "District-wide",
+                content_type: "news",
+                event_time,
+                developing_event_id: None,
+                lon_lat: Some((90.4125, 23.8103)),
+                fact_attributions: &fact_attributions,
+            },
+        )
+        .await;
+
+        sqlx::query(
+            "INSERT INTO cluster_merges (absorbed_cluster_id, survivor_cluster_id) VALUES ($1, $2)",
+        )
+        .bind(merged_id)
+        .bind(surv_id)
+        .execute(&pool_task)
+        .await
+        .expect("insert fixture cluster_merges");
+
         let client = Client::new();
 
         // Pin detail follows merge redirect and strips evidence arrays.
