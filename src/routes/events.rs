@@ -595,11 +595,7 @@ async fn get_developing_event_detail(
     let started_bst_date = earliest_time.with_timezone(&offset).date_naive();
 
     let mut developments = Vec::with_capacity(cluster_rows.len());
-    for (idx, (row, pin_detail)) in cluster_rows
-        .iter()
-        .zip(pin_details.into_iter())
-        .enumerate()
-    {
+    for (idx, (row, pin_detail)) in cluster_rows.iter().zip(pin_details).enumerate() {
         let cl_bst_date = row.event_time.with_timezone(&offset).date_naive();
         let day_number = ((cl_bst_date - started_bst_date).num_days() + 1).max(1) as i32;
         developments.push(DevelopingEventDevelopmentItem {
