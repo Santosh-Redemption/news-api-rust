@@ -22,7 +22,10 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::Settings;
-use crate::db::repo::{DevelopingEventRow, insert_outbox_event, strip_fact_attributions};
+use crate::db::repo::{
+    DevelopingEventPolicyRow, DevelopingEventRow, get_developing_event_policy, insert_outbox_event,
+    list_auto_live_event_ids, list_effective_live_event_ids_on, strip_fact_attributions,
+};
 use crate::error::{ApiError, AppBytes, AppPath, AppQuery};
 use crate::models::DoubleOption;
 use crate::models::map_contract::{
@@ -103,11 +106,66 @@ struct ListAdminEventsQuery {
     limit: Option<String>,
 }
 
+/// Public JSON representation of the singleton `developing_event_policy`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DevelopingEventPolicyDto {
+    pub mode: String,
+    pub allow_crisis: bool,
+    pub allow_trending: bool,
+    pub min_corroboration: f64,
+    pub min_sources: i32,
+    pub max_auto_live: i32,
+    pub updated_at: String,
+}
+
+impl From<&DevelopingEventPolicyRow> for DevelopingEventPolicyDto {
+    fn from(row: &DevelopingEventPolicyRow) -> Self {
+        Self {
+            mode: row.mode.clone(),
+            allow_crisis: row.allow_crisis,
+            allow_trending: row.allow_trending,
+            min_corroboration: row.min_corroboration.to_f64().unwrap_or(75.0),
+            min_sources: row.min_sources,
+            max_auto_live: row.max_auto_live,
+            updated_at: to_bst_iso(row.updated_at),
+        }
+    }
+}
+
+/// Counts previewed for a candidate or active publishing policy.
+#[derive(Debug, Clone, Serialize)]
+pub struct DevelopingEventPolicyPreview {
+    pub approved_live: i64,
+    pub auto_live: i64,
+    pub total_live: i64,
+    pub pending: i64,
+}
+
+/// Response body for `GET`/`PATCH /api/v1/admin/news/events/policy` and `POST /policy/preview`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminPolicyResponse {
+    pub policy: DevelopingEventPolicyDto,
+    pub preview: DevelopingEventPolicyPreview,
+}
+
+/// Request body for `PATCH /api/v1/admin/news/events/policy` and `POST /policy/preview`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyUpdateRequest {
+    pub mode: Option<String>,
+    pub allow_crisis: Option<bool>,
+    pub allow_trending: Option<bool>,
+    pub min_corroboration: Option<f64>,
+    pub min_sources: Option<i32>,
+    pub max_auto_live: Option<i32>,
+}
+
 /// Tab counts returned alongside `GET /api/v1/admin/news/events`.
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AdminDevelopingEventCounts {
     pub pending: i64,
     pub live: i64,
+    pub auto_live: i64,
     pub retired: i64,
     pub all: i64,
 }
@@ -119,6 +177,8 @@ pub struct AdminDevelopingEventItem {
     #[serde(flatten)]
     pub summary: DevelopingEventSummary,
     pub is_approved: bool,
+    pub is_effective_live: bool,
+    pub live_reason: Option<String>,
     pub approved_at: Option<String>,
     pub pinned_at: Option<String>,
     pub is_force_retired: bool,
@@ -134,14 +194,44 @@ pub struct AdminDevelopingEventItem {
 pub struct AdminDevelopingEventListResponse {
     pub timezone: String,
     pub generated_at: String,
+    pub policy: DevelopingEventPolicyDto,
     pub counts: AdminDevelopingEventCounts,
     pub items: Vec<AdminDevelopingEventItem>,
 }
 
-fn to_admin_item(row: &DevelopingEventRow, summary: DevelopingEventSummary) -> AdminDevelopingEventItem {
+fn live_status_for_row(
+    row: &DevelopingEventRow,
+    policy: &DevelopingEventPolicyRow,
+    auto_live_set: &HashSet<Uuid>,
+) -> (bool, Option<String>) {
+    let active = !row.is_force_retired && matches!(row.status.as_str(), "developing" | "monitoring");
+    if !active {
+        return (false, None);
+    }
+    if row.is_approved {
+        return (true, Some("approved".to_owned()));
+    }
+    if policy.mode == "open" {
+        return (true, Some("open".to_owned()));
+    }
+    if policy.mode == "autopilot" && auto_live_set.contains(&row.id) {
+        return (true, Some("autopilot".to_owned()));
+    }
+    (false, None)
+}
+
+fn to_admin_item(
+    row: &DevelopingEventRow,
+    summary: DevelopingEventSummary,
+    policy: &DevelopingEventPolicyRow,
+    auto_live_set: &HashSet<Uuid>,
+) -> AdminDevelopingEventItem {
+    let (is_effective_live, live_reason) = live_status_for_row(row, policy, auto_live_set);
     AdminDevelopingEventItem {
         summary,
         is_approved: row.is_approved,
+        is_effective_live,
+        live_reason,
         approved_at: row.approved_at.map(to_bst_iso),
         pinned_at: row.pinned_at.map(to_bst_iso),
         is_force_retired: row.is_force_retired,
@@ -157,6 +247,110 @@ fn is_event_public(event: &DevelopingEventRow) -> bool {
     event.is_approved
         && !event.is_force_retired
         && matches!(event.status.as_str(), "developing" | "monitoring")
+}
+
+fn is_event_effective_public(
+    event: &DevelopingEventRow,
+    policy: &DevelopingEventPolicyRow,
+    auto_live_set: &HashSet<Uuid>,
+) -> bool {
+    live_status_for_row(event, policy, auto_live_set).0
+}
+
+fn apply_policy_update(
+    base: &DevelopingEventPolicyRow,
+    req: &PolicyUpdateRequest,
+) -> Result<DevelopingEventPolicyRow, ApiError> {
+    let mut next = base.clone();
+    if let Some(ref raw_mode) = req.mode {
+        let mode = raw_mode.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "manual" | "autopilot" | "open") {
+            return Err(ApiError::invalid_parameter(
+                "Field 'mode' must be 'manual', 'autopilot', or 'open'.",
+            ));
+        }
+        next.mode = mode;
+    }
+    if let Some(v) = req.allow_crisis {
+        next.allow_crisis = v;
+    }
+    if let Some(v) = req.allow_trending {
+        next.allow_trending = v;
+    }
+    if let Some(v) = req.min_corroboration {
+        if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+            return Err(ApiError::invalid_parameter(
+                "Field 'min_corroboration' must be between 0 and 100.",
+            ));
+        }
+        next.min_corroboration =
+            Decimal::from_str(&format!("{v:.2}")).unwrap_or(base.min_corroboration);
+    }
+    if let Some(v) = req.min_sources {
+        if !(1..=50).contains(&v) {
+            return Err(ApiError::invalid_parameter(
+                "Field 'min_sources' must be between 1 and 50.",
+            ));
+        }
+        next.min_sources = v;
+    }
+    if let Some(v) = req.max_auto_live {
+        if !(1..=50).contains(&v) {
+            return Err(ApiError::invalid_parameter(
+                "Field 'max_auto_live' must be between 1 and 50.",
+            ));
+        }
+        next.max_auto_live = v;
+    }
+    Ok(next)
+}
+
+async fn compute_policy_preview_on(
+    conn: &mut PgConnection,
+    policy: &DevelopingEventPolicyRow,
+) -> Result<(DevelopingEventPolicyPreview, i64, i64, Vec<Uuid>), sqlx::Error> {
+    let base_counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        r#"
+        SELECT
+            COUNT(*) FILTER (
+                WHERE is_approved = TRUE
+                  AND is_force_retired = FALSE
+                  AND status IN ('developing', 'monitoring')
+            ) AS approved_live,
+            COUNT(*) FILTER (
+                WHERE is_approved = FALSE
+                  AND is_force_retired = FALSE
+                  AND status IN ('developing', 'monitoring')
+            ) AS unapproved_active,
+            COUNT(*) FILTER (
+                WHERE is_force_retired = TRUE
+                   OR status IN ('resolved', 'archived')
+            ) AS retired,
+            COUNT(*) AS all_count,
+            0::bigint AS unused
+        FROM developing_events
+        "#,
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    let (approved_live, unapproved_active, retired, all_count, _) = base_counts;
+
+    let (auto_live, auto_ids) = match policy.mode.as_str() {
+        "open" => (unapproved_active, Vec::new()),
+        "autopilot" => {
+            let ids = list_auto_live_event_ids(&mut *conn, policy).await?;
+            let n = ids.len() as i64;
+            (n, ids)
+        }
+        _ => (0_i64, Vec::new()),
+    };
+    let preview = DevelopingEventPolicyPreview {
+        approved_live,
+        auto_live,
+        total_live: approved_live + auto_live,
+        pending: (unapproved_active - auto_live).max(0),
+    };
+    Ok((preview, retired, all_count, auto_ids))
 }
 
 /// Request body for `POST /api/v1/admin/news/events`.
@@ -252,10 +446,214 @@ pub fn router() -> Router<AppState> {
             get(list_developing_events_admin).post(create_developing_event_admin),
         )
         .route(
+            "/api/v1/admin/news/events/policy",
+            get(get_policy_admin).patch(patch_policy_admin),
+        )
+        .route(
+            "/api/v1/admin/news/events/policy/preview",
+            axum::routing::post(preview_policy_admin),
+        )
+        .route(
             "/api/v1/admin/news/events/{event_id}",
             patch(patch_developing_event_admin),
         )
         .layer(middleware::map_response(add_no_store_header))
+}
+
+/// Return current publishing policy and live preview counts (`GET /api/v1/admin/news/events/policy`).
+async fn get_policy_admin(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
+    let mut conn = state.pool.acquire().await?;
+    let policy = get_developing_event_policy(&mut *conn).await?;
+    let (preview, _, _, _) = compute_policy_preview_on(&mut conn, &policy).await?;
+    let payload = AdminPolicyResponse {
+        policy: DevelopingEventPolicyDto::from(&policy),
+        preview,
+    };
+    let body_vec = serde_json::to_vec(&payload).map_err(|err| {
+        tracing::error!(error = %err, "Failed to serialize admin policy response");
+        ApiError::internal("An internal server error occurred.")
+    })?;
+    Ok(json_bytes_response(StatusCode::OK, body_vec))
+}
+
+/// Preview live counts for a candidate policy without persisting (`POST /api/v1/admin/news/events/policy/preview`).
+async fn preview_policy_admin(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    AppBytes(body): AppBytes,
+) -> Result<Response, ApiError> {
+    let req: PolicyUpdateRequest = parse_admin_json(&body)?;
+    let mut conn = state.pool.acquire().await?;
+    let current = get_developing_event_policy(&mut *conn).await?;
+    let candidate = apply_policy_update(&current, &req)?;
+    let (preview, _, _, _) = compute_policy_preview_on(&mut conn, &candidate).await?;
+    let payload = AdminPolicyResponse {
+        policy: DevelopingEventPolicyDto::from(&candidate),
+        preview,
+    };
+    let body_vec = serde_json::to_vec(&payload).map_err(|err| {
+        tracing::error!(error = %err, "Failed to serialize admin policy preview");
+        ApiError::internal("An internal server error occurred.")
+    })?;
+    Ok(json_bytes_response(StatusCode::OK, body_vec))
+}
+
+/// Persist publishing policy updates, sync alerts/SSE diff, and invalidate caches (`PATCH /api/v1/admin/news/events/policy`).
+async fn patch_policy_admin(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    AppBytes(body): AppBytes,
+) -> Result<Response, ApiError> {
+    let req: PolicyUpdateRequest = parse_admin_json(&body)?;
+    let now_utc = Utc::now();
+    let mut tx = state.pool.begin().await?;
+
+    let current = sqlx::query_as::<_, DevelopingEventPolicyRow>(
+        r#"
+        SELECT mode, allow_crisis, allow_trending, min_corroboration,
+               min_sources, max_auto_live, updated_at
+        FROM developing_event_policy
+        WHERE id = 1
+        FOR UPDATE
+        "#,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_default();
+
+    let live_before: HashSet<Uuid> = list_effective_live_event_ids_on(&mut tx, &current)
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut next = apply_policy_update(&current, &req)?;
+    next.updated_at = now_utc;
+
+    sqlx::query(
+        r#"
+        INSERT INTO developing_event_policy (
+            id, mode, allow_crisis, allow_trending, min_corroboration,
+            min_sources, max_auto_live, updated_at
+        )
+        VALUES (1, $1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (id) DO UPDATE SET
+            mode = EXCLUDED.mode,
+            allow_crisis = EXCLUDED.allow_crisis,
+            allow_trending = EXCLUDED.allow_trending,
+            min_corroboration = EXCLUDED.min_corroboration,
+            min_sources = EXCLUDED.min_sources,
+            max_auto_live = EXCLUDED.max_auto_live,
+            updated_at = EXCLUDED.updated_at
+        "#,
+    )
+    .bind(&next.mode)
+    .bind(next.allow_crisis)
+    .bind(next.allow_trending)
+    .bind(next.min_corroboration)
+    .bind(next.min_sources)
+    .bind(next.max_auto_live)
+    .bind(next.updated_at)
+    .execute(&mut *tx)
+    .await?;
+
+    let live_after = list_effective_live_event_ids_on(&mut tx, &next).await?;
+    let live_after_set: HashSet<Uuid> = live_after.iter().copied().collect();
+
+    // Events removed from public visibility under the new policy.
+    let removed_ids: Vec<Uuid> = live_before
+        .iter()
+        .filter(|id| !live_after_set.contains(id))
+        .copied()
+        .collect();
+    if !removed_ids.is_empty() {
+        let refs: Vec<String> = removed_ids.iter().map(|id| format!("event:{id}")).collect();
+        retire_incident_alerts_for_refs(&mut tx, &refs, now_utc).await?;
+        let today_date = vec![now_utc.with_timezone(&bst()).date_naive().format("%Y-%m-%d").to_string()];
+        for id in &removed_ids {
+            let retired_payload = json!({
+                "id": id.to_string(),
+                "status": "archived",
+            });
+            insert_outbox_event(
+                &mut *tx,
+                "developing_event_retired",
+                None,
+                &today_date,
+                &retired_payload,
+            )
+            .await?;
+        }
+    }
+
+    // Cap newly promoted SSE broadcasts at top 20 by spotlight rank to avoid storming clients.
+    let added_ids: Vec<Uuid> = live_after
+        .iter()
+        .filter(|id| !live_before.contains(id))
+        .take(20)
+        .copied()
+        .collect();
+    if !added_ids.is_empty() {
+        let select_sql = format!(
+            "SELECT {RETURNING_EVENT_COLUMNS} FROM developing_events WHERE id = ANY($1) \
+             ORDER BY is_pinned_spotlight DESC, pinned_at DESC NULLS LAST, \
+             spotlight_score DESC, last_development_at DESC, id ASC"
+        );
+        let added_rows = sqlx::query_as::<_, DevelopingEventRow>(sqlx::AssertSqlSafe(select_sql))
+            .bind(&added_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        let added_summaries = build_developing_event_summaries(
+            &mut tx,
+            &state.settings.news_portal_base_url,
+            &added_rows,
+        )
+        .await?;
+        let offset = bst();
+        for (ev, summary) in added_rows.iter().zip(added_summaries) {
+            let affected_dates = vec![
+                ev.last_development_at
+                    .with_timezone(&offset)
+                    .date_naive()
+                    .format("%Y-%m-%d")
+                    .to_string(),
+            ];
+            let upserted_payload = serde_json::to_value(&summary).map_err(|err| {
+                tracing::error!(error = %err, "Failed to serialize developing_event_upserted payload");
+                ApiError::internal("An internal server error occurred.")
+            })?;
+            insert_outbox_event(
+                &mut *tx,
+                "developing_event_upserted",
+                ev.primary_district_id.as_deref(),
+                &affected_dates,
+                &upserted_payload,
+            )
+            .await?;
+        }
+    }
+
+    let (preview, _, _, _) = compute_policy_preview_on(&mut tx, &next).await?;
+    let payload = AdminPolicyResponse {
+        policy: DevelopingEventPolicyDto::from(&next),
+        preview,
+    };
+    let body_vec = serde_json::to_vec(&payload).map_err(|err| {
+        tracing::error!(error = %err, "Failed to serialize updated admin policy");
+        ApiError::internal("An internal server error occurred.")
+    })?;
+
+    sqlx::query("SELECT pg_notify('news_events', 'policy_updated')")
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    state.caches.invalidate_events_mutation();
+    state.caches.alerts_overlay.invalidate_all();
+
+    Ok(json_bytes_response(StatusCode::OK, body_vec))
 }
 
 /// Fail-closed static Bearer authentication against `settings.admin_api_key`.
@@ -453,29 +851,18 @@ async fn list_developing_events_admin(
         .filter(|s| !s.is_empty())
         .map(|s| format!("%{}%", escape_like(s)));
 
-    let counts = sqlx::query_as::<_, AdminDevelopingEventCounts>(
-        r#"
-        SELECT
-            COUNT(*) FILTER (
-                WHERE is_approved = FALSE
-                  AND is_force_retired = FALSE
-                  AND status IN ('developing', 'monitoring')
-            ) AS pending,
-            COUNT(*) FILTER (
-                WHERE is_approved = TRUE
-                  AND is_force_retired = FALSE
-                  AND status IN ('developing', 'monitoring')
-            ) AS live,
-            COUNT(*) FILTER (
-                WHERE is_force_retired = TRUE
-                   OR status IN ('resolved', 'archived')
-            ) AS retired,
-            COUNT(*) AS all
-        FROM developing_events
-        "#,
-    )
-    .fetch_one(&state.pool)
-    .await?;
+    let mut conn = state.pool.acquire().await?;
+    let policy = get_developing_event_policy(&mut *conn).await?;
+    let (preview, retired_count, all_count, auto_ids) =
+        compute_policy_preview_on(&mut conn, &policy).await?;
+    let auto_live_set: HashSet<Uuid> = auto_ids.iter().copied().collect();
+    let counts = AdminDevelopingEventCounts {
+        pending: preview.pending,
+        live: preview.total_live,
+        auto_live: preview.auto_live,
+        retired: retired_count,
+        all: all_count,
+    };
 
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
         "SELECT {RETURNING_EVENT_COLUMNS} FROM developing_events"
@@ -493,17 +880,41 @@ async fn list_developing_events_admin(
     match review_state {
         AdminReviewState::Pending => {
             push_cond(&mut qb, &mut has_where);
-            qb.push(
-                "is_approved = FALSE AND is_force_retired = FALSE \
-                 AND status IN ('developing', 'monitoring')",
-            );
+            match policy.mode.as_str() {
+                "open" => {
+                    qb.push("FALSE");
+                }
+                "autopilot" if !auto_ids.is_empty() => {
+                    qb.push(
+                        "is_approved = FALSE AND is_force_retired = FALSE \
+                         AND status IN ('developing', 'monitoring') \
+                         AND NOT (id = ANY(",
+                    );
+                    qb.push_bind(auto_ids.clone());
+                    qb.push("))");
+                }
+                _ => {
+                    qb.push(
+                        "is_approved = FALSE AND is_force_retired = FALSE \
+                         AND status IN ('developing', 'monitoring')",
+                    );
+                }
+            }
         }
         AdminReviewState::Live => {
             push_cond(&mut qb, &mut has_where);
-            qb.push(
-                "is_approved = TRUE AND is_force_retired = FALSE \
-                 AND status IN ('developing', 'monitoring')",
-            );
+            qb.push("is_force_retired = FALSE AND status IN ('developing', 'monitoring')");
+            match policy.mode.as_str() {
+                "open" => {}
+                "autopilot" if !auto_ids.is_empty() => {
+                    qb.push(" AND (is_approved = TRUE OR id = ANY(");
+                    qb.push_bind(auto_ids.clone());
+                    qb.push("))");
+                }
+                _ => {
+                    qb.push(" AND is_approved = TRUE");
+                }
+            }
         }
         AdminReviewState::Retired => {
             push_cond(&mut qb, &mut has_where);
@@ -550,10 +961,9 @@ async fn list_developing_events_admin(
 
     let rows = qb
         .build_query_as::<DevelopingEventRow>()
-        .fetch_all(&state.pool)
+        .fetch_all(&mut *conn)
         .await?;
 
-    let mut conn = state.pool.acquire().await?;
     let summaries = build_developing_event_summaries(
         &mut conn,
         &state.settings.news_portal_base_url,
@@ -565,12 +975,13 @@ async fn list_developing_events_admin(
     let items: Vec<AdminDevelopingEventItem> = rows
         .iter()
         .zip(summaries)
-        .map(|(row, summary)| to_admin_item(row, summary))
+        .map(|(row, summary)| to_admin_item(row, summary, &policy, &auto_live_set))
         .collect();
 
     let payload = AdminDevelopingEventListResponse {
         timezone: DEFAULT_TIMEZONE.to_string(),
         generated_at: now_bst_iso(),
+        policy: DevelopingEventPolicyDto::from(&policy),
         counts,
         items,
     };
@@ -957,6 +1368,67 @@ impl FromRequestParts<AppState> for AdminAuth {
     }
 }
 
+async fn lock_policy_for_share(
+    tx: &mut PgConnection,
+) -> Result<DevelopingEventPolicyRow, sqlx::Error> {
+    Ok(sqlx::query_as::<_, DevelopingEventPolicyRow>(
+        r#"
+        SELECT mode, allow_crisis, allow_trending, min_corroboration,
+               min_sources, max_auto_live, updated_at
+        FROM developing_event_policy
+        WHERE id = 1
+        FOR SHARE
+        "#,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_default())
+}
+
+async fn emit_autopilot_evictions(
+    tx: &mut PgConnection,
+    auto_before: &HashSet<Uuid>,
+    auto_after: &HashSet<Uuid>,
+    exclude_event_id: Uuid,
+    now_utc: DateTime<Utc>,
+) -> Result<i64, sqlx::Error> {
+    let evicted_auto_ids: Vec<Uuid> = auto_before
+        .iter()
+        .filter(|id| **id != exclude_event_id && !auto_after.contains(id))
+        .copied()
+        .collect();
+    if evicted_auto_ids.is_empty() {
+        return Ok(0);
+    }
+    let refs: Vec<String> = evicted_auto_ids
+        .iter()
+        .map(|id| format!("event:{id}"))
+        .collect();
+    let retired = retire_incident_alerts_for_refs(&mut *tx, &refs, now_utc).await?;
+    let today_date = vec![
+        now_utc
+            .with_timezone(&bst())
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string(),
+    ];
+    for id in &evicted_auto_ids {
+        let retired_payload = json!({
+            "id": id.to_string(),
+            "status": "archived",
+        });
+        insert_outbox_event(
+            &mut *tx,
+            "developing_event_retired",
+            None,
+            &today_date,
+            &retired_payload,
+        )
+        .await?;
+    }
+    Ok(retired)
+}
+
 /// Manually promote/create a `DevelopingEvent` from one or more `NewsCluster`s
 /// (`POST /api/v1/admin/news/events`).
 async fn create_developing_event_admin(
@@ -973,6 +1445,11 @@ async fn create_developing_event_admin(
 
     let now_utc = Utc::now();
     let mut tx = state.pool.begin().await?;
+    let policy = lock_policy_for_share(&mut tx).await?;
+    let auto_before: HashSet<Uuid> = list_auto_live_event_ids(&mut *tx, &policy)
+        .await?
+        .into_iter()
+        .collect();
     let clusters = load_clusters_or_404(&mut tx, &payload.cluster_ids).await?;
     let root_cl = &clusters[0];
     let latest_cl = &clusters[clusters.len() - 1];
@@ -1120,7 +1597,9 @@ async fn create_developing_event_admin(
     affected_dates.sort();
     affected_dates.dedup();
 
-    if event.is_approved {
+    let auto_after_vec = list_auto_live_event_ids(&mut *tx, &policy).await?;
+    let auto_live_set: HashSet<Uuid> = auto_after_vec.iter().copied().collect();
+    if is_event_effective_public(&event, &policy, &auto_live_set) {
         let outbox_payload = serde_json::to_value(&summary).map_err(|err| {
             tracing::error!(error = %err, "Failed to serialize developing_event_upserted payload");
             ApiError::internal("An internal server error occurred.")
@@ -1135,7 +1614,13 @@ async fn create_developing_event_admin(
         .await?;
     }
 
-    let admin_item = to_admin_item(&event, summary);
+    let retired_alerts = if policy.mode == "autopilot" {
+        emit_autopilot_evictions(&mut tx, &auto_before, &auto_live_set, event.id, now_utc).await?
+    } else {
+        0
+    };
+
+    let admin_item = to_admin_item(&event, summary, &policy, &auto_live_set);
     let body_vec = serde_json::to_vec(&admin_item).map_err(|err| {
         tracing::error!(error = %err, "Failed to serialize created developing event summary");
         ApiError::internal("An internal server error occurred.")
@@ -1143,6 +1628,9 @@ async fn create_developing_event_admin(
 
     tx.commit().await?;
     state.caches.invalidate_events_mutation();
+    if retired_alerts > 0 {
+        state.caches.alerts_overlay.invalidate_all();
+    }
 
     Ok(json_bytes_response(StatusCode::CREATED, body_vec))
 }
@@ -1160,6 +1648,7 @@ async fn patch_developing_event_admin(
     let now_utc = Utc::now();
 
     let mut tx = state.pool.begin().await?;
+    let policy = lock_policy_for_share(&mut tx).await?;
     let select_sql = format!(
         "SELECT {RETURNING_EVENT_COLUMNS} FROM developing_events WHERE id = $1 FOR UPDATE"
     );
@@ -1171,8 +1660,14 @@ async fn patch_developing_event_admin(
             ApiError::event_not_found("No developing event found for the given ID.")
         })?;
 
-    let was_public = is_event_public(&event);
-    let was_visible_anywhere = event.is_approved && !event.is_force_retired;
+    let auto_before: HashSet<Uuid> = list_auto_live_event_ids(&mut *tx, &policy)
+        .await?
+        .into_iter()
+        .collect();
+    let was_public = is_event_effective_public(&event, &policy, &auto_before);
+    let was_strictly_approved_public = is_event_public(&event);
+    let was_visible_anywhere = !event.is_force_retired
+        && (event.is_approved || policy.mode == "open" || was_public);
 
     if let Some(approved) = payload.is_approved {
         if approved {
@@ -1222,7 +1717,7 @@ async fn patch_developing_event_admin(
             event.is_pinned_spotlight = false;
             event.pinned_at = None;
         }
-    } else if !was_public && is_event_public(&event) && event.is_pinned_spotlight {
+    } else if !was_strictly_approved_public && is_event_public(&event) && event.is_pinned_spotlight {
         // Defensively clear any stale pin carried from before approval/restoration so
         // approving an old row never produces two simultaneously pinned spotlights.
         event.is_pinned_spotlight = false;
@@ -1356,8 +1851,10 @@ async fn patch_developing_event_admin(
             .to_string(),
     ];
 
-    let is_public_now = is_event_public(&event);
-    let retired_alerts = if !is_public_now {
+    let auto_after_vec = list_auto_live_event_ids(&mut *tx, &policy).await?;
+    let auto_after: HashSet<Uuid> = auto_after_vec.iter().copied().collect();
+    let is_public_now = is_event_effective_public(&event, &policy, &auto_after);
+    let mut retired_alerts = if !is_public_now {
         let refs = vec![format!("event:{}", event.id)];
         retire_incident_alerts_for_refs(&mut tx, &refs, now_utc).await?
     } else {
@@ -1377,7 +1874,9 @@ async fn patch_developing_event_admin(
             &upserted_payload,
         )
         .await?;
-    } else if was_public || (was_visible_anywhere && (!event.is_approved || event.is_force_retired))
+    } else if was_public
+        || (was_visible_anywhere
+            && ((!event.is_approved && policy.mode != "open") || event.is_force_retired))
     {
         let retired_status = if matches!(event.status.as_str(), "resolved" | "archived") {
             event.status.as_str()
@@ -1398,7 +1897,56 @@ async fn patch_developing_event_admin(
         .await?;
     }
 
-    let admin_item = to_admin_item(&event, summary);
+    // In autopilot mode, emit developing_event_retired (and retire alerts) for evicted events
+    // and developing_event_upserted for newly promoted backfill events in the top-N window.
+    if policy.mode == "autopilot" {
+        retired_alerts +=
+            emit_autopilot_evictions(&mut tx, &auto_before, &auto_after, event.id, now_utc).await?;
+
+        let promoted_auto_ids: Vec<Uuid> = auto_after_vec
+            .iter()
+            .filter(|id| **id != event.id && !auto_before.contains(id))
+            .copied()
+            .collect();
+        if !promoted_auto_ids.is_empty() {
+            let select_sql = format!(
+                "SELECT {RETURNING_EVENT_COLUMNS} FROM developing_events WHERE id = ANY($1)"
+            );
+            let promoted_rows =
+                sqlx::query_as::<_, DevelopingEventRow>(sqlx::AssertSqlSafe(select_sql))
+                    .bind(&promoted_auto_ids)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            let promoted_summaries = build_developing_event_summaries(
+                &mut tx,
+                &state.settings.news_portal_base_url,
+                &promoted_rows,
+            )
+            .await?;
+            let offset = bst();
+            for (p_ev, p_sum) in promoted_rows.iter().zip(promoted_summaries) {
+                let p_dates = vec![
+                    p_ev.last_development_at
+                        .with_timezone(&offset)
+                        .date_naive()
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                ];
+                if let Ok(p_val) = serde_json::to_value(&p_sum) {
+                    insert_outbox_event(
+                        &mut *tx,
+                        "developing_event_upserted",
+                        p_ev.primary_district_id.as_deref(),
+                        &p_dates,
+                        &p_val,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    let admin_item = to_admin_item(&event, summary, &policy, &auto_after);
     let body_vec = serde_json::to_vec(&admin_item).map_err(|err| {
         tracing::error!(error = %err, "Failed to serialize patched developing event summary");
         ApiError::internal("An internal server error occurred.")

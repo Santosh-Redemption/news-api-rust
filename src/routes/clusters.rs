@@ -21,8 +21,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::cache::CachedResponse;
 use crate::db::repo::{
-    CLUSTER_DETAIL_SELECT_SQL, ClusterDetailRow, fetch_cluster_detail_by_id, hydrate_pin_details,
-    list_cluster_revisions, resolve_merged_cluster_id, safe_coverage_breakdown,
+    CLUSTER_DETAIL_SELECT_SQL, ClusterDetailRow, EffectiveDevelopingFilter,
+    fetch_cluster_detail_by_id, hydrate_pin_details, hydrate_pin_details_with_filter,
+    list_cluster_revisions,
+    resolve_effective_developing_filter, resolve_merged_cluster_id, safe_coverage_breakdown,
     strip_fact_attributions,
 };
 use crate::error::{ApiError, AppPath, AppQuery};
@@ -592,7 +594,7 @@ async fn list_news_clusters(
     let min_sources = parse_optional_i32(params.min_sources.as_deref(), "min_sources")?;
     let limit = parse_limit(params.limit.as_deref())?;
 
-    let parsed = parse_cluster_filters(
+    let mut parsed = parse_cluster_filters(
         params.precision.as_deref(),
         params.category.as_deref(),
         params.content_type.as_deref(),
@@ -616,6 +618,10 @@ async fn list_news_clusters(
         params.q.as_deref(),
         params.sort.as_deref(),
     )?;
+    if parsed.developing_only {
+        let (_policy, filter) = resolve_effective_developing_filter(&state.pool).await?;
+        parsed.developing_filter = filter;
+    }
 
     let today = today_bst();
     let (start_dt, end_dt, response_date) = resolve_date_bounds(&parsed, today)?;
@@ -935,6 +941,7 @@ fn parse_detailed_fact_attributions(raw: &Value) -> Vec<TraceFactAttribution> {
 async fn load_thread_clusters(
     pool: &sqlx::PgPool,
     cluster: &ClusterDetailRow,
+    expand_developing_event: bool,
 ) -> Result<Vec<RelatedClusterSummary>, sqlx::Error> {
     let mut discovered_ids: HashSet<Uuid> = HashSet::new();
     discovered_ids.insert(cluster.id);
@@ -995,7 +1002,8 @@ async fn load_thread_clusters(
         }
     }
 
-    if let Some(dev_ev_id) = cluster.developing_event_id
+    if expand_developing_event
+        && let Some(dev_ev_id) = cluster.developing_event_id
         && discovered_ids.len() < THREAD_MAX_CLUSTERS
     {
         let remaining = (THREAD_MAX_CLUSTERS - discovered_ids.len()) as i64;
@@ -1006,12 +1014,6 @@ async fn load_thread_clusters(
             FROM news_clusters
             WHERE developing_event_id = $1
               AND NOT (id = ANY($2))
-              AND EXISTS (
-                  SELECT 1 FROM developing_events de
-                  WHERE de.id = $1
-                    AND de.is_approved = TRUE
-                    AND de.is_force_retired = FALSE
-              )
             ORDER BY event_time ASC, id ASC
             LIMIT $3
             "#,
@@ -1088,10 +1090,17 @@ async fn get_cluster_trace(
         ));
     };
 
-    let mut details = hydrate_pin_details(
+    let developing_filter = if detail_row.developing_event_id.is_some() {
+        Some(resolve_effective_developing_filter(&state.pool).await?.1)
+    } else {
+        None
+    };
+
+    let mut details = hydrate_pin_details_with_filter(
         &state.pool,
         &state.settings.news_portal_base_url,
         std::slice::from_ref(&detail_row),
+        developing_filter.as_ref(),
     )
     .await?;
     let cluster_detail = details.pop().ok_or_else(|| {
@@ -1220,45 +1229,57 @@ async fn get_cluster_trace(
     let followup_clusters = followup_rows.iter().map(to_related_summary).collect();
 
     let developing_event = if let Some(dev_ev_id) = detail_row.developing_event_id {
-        sqlx::query_as::<_, DevelopingEventSummaryRow>(
-            r#"
-            SELECT
-                id,
-                status,
-                sensitivity_tier,
-                title_en,
-                title_bn,
-                cluster_count,
-                distinct_bst_days
-            FROM developing_events
-            WHERE id = $1
-              AND is_approved = TRUE
-              AND is_force_retired = FALSE
-            "#,
-        )
-        .bind(dev_ev_id)
-        .fetch_optional(&state.pool)
-        .await?
-        .map(|ev| RelatedDevelopingEventSummary {
-            id: ev.id.to_string(),
-            status: ev
-                .status
-                .parse::<DevelopingEventStatus>()
-                .unwrap_or(DevelopingEventStatus::Developing),
-            sensitivity_tier: ev
-                .sensitivity_tier
-                .parse::<DevelopingEventTier>()
-                .unwrap_or(DevelopingEventTier::Trending),
-            title_en: ev.title_en,
-            title_bn: ev.title_bn,
-            cluster_count: ev.cluster_count,
-            distinct_bst_days: ev.distinct_bst_days,
-        })
+        let filter = developing_filter
+            .as_ref()
+            .expect("developing_filter resolved when developing_event_id is Some");
+        let mut ev_qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT id, status, sensitivity_tier, title_en, title_bn, \
+             cluster_count, distinct_bst_days FROM developing_events WHERE id = ",
+        );
+        ev_qb.push_bind(dev_ev_id);
+        ev_qb.push(" AND is_force_retired = FALSE");
+        match filter {
+            EffectiveDevelopingFilter::Manual => {
+                ev_qb.push(" AND is_approved = TRUE");
+            }
+            EffectiveDevelopingFilter::Open => {}
+            EffectiveDevelopingFilter::Autopilot(auto_ids) => {
+                if auto_ids.is_empty() {
+                    ev_qb.push(" AND is_approved = TRUE");
+                } else {
+                    ev_qb.push(
+                        " AND (is_approved = TRUE OR (status IN ('developing', 'monitoring') AND id = ANY(",
+                    );
+                    ev_qb.push_bind(auto_ids.clone());
+                    ev_qb.push(")))");
+                }
+            }
+        }
+        ev_qb
+            .build_query_as::<DevelopingEventSummaryRow>()
+            .fetch_optional(&state.pool)
+            .await?
+            .map(|ev| RelatedDevelopingEventSummary {
+                id: ev.id.to_string(),
+                status: ev
+                    .status
+                    .parse::<DevelopingEventStatus>()
+                    .unwrap_or(DevelopingEventStatus::Developing),
+                sensitivity_tier: ev
+                    .sensitivity_tier
+                    .parse::<DevelopingEventTier>()
+                    .unwrap_or(DevelopingEventTier::Trending),
+                title_en: ev.title_en,
+                title_bn: ev.title_bn,
+                cluster_count: ev.cluster_count,
+                distinct_bst_days: ev.distinct_bst_days,
+            })
     } else {
         None
     };
 
-    let thread_clusters = load_thread_clusters(&state.pool, &detail_row).await?;
+    let thread_clusters =
+        load_thread_clusters(&state.pool, &detail_row, developing_event.is_some()).await?;
 
     let trace_payload = ClusterTraceResponse {
         cluster: cluster_detail,

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::cache::CachedResponse;
+use crate::db::repo::resolve_effective_developing_filter;
 use crate::error::{ApiError, AppQuery};
 use crate::routes::parse_bool_query_param;
 use crate::etag::{build_etag_json_response, compute_etag, etag_response_from_bytes};
@@ -219,7 +220,7 @@ async fn get_news_facets(
         parse_optional_f64(params.min_corroboration.as_deref(), "min_corroboration")?;
     let min_sources = parse_optional_i32(params.min_sources.as_deref(), "min_sources")?;
 
-    let parsed = parse_cluster_filters(
+    let mut parsed = parse_cluster_filters(
         params.precision.as_deref(),
         params.category.as_deref(),
         params.content_type.as_deref(),
@@ -243,6 +244,10 @@ async fn get_news_facets(
         params.q.as_deref(),
         None,
     )?;
+    if parsed.developing_only {
+        let (_policy, filter) = resolve_effective_developing_filter(&state.pool).await?;
+        parsed.developing_filter = filter;
+    }
 
     let today = today_bst();
     let (start_dt, end_dt, _) = resolve_date_bounds(&parsed, today)?;

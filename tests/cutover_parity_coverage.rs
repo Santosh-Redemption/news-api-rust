@@ -762,6 +762,7 @@ fn developing_events_mock_contract_json_parity() {
 
 #[tokio::test]
 async fn approval_gate_hides_unapproved_and_force_retired_and_drives_admin_lifecycle() {
+    let _guard = outbox_test_mutex().lock().await;
     let secret = "cutover-approval-gate-secret";
     let (base_no_auth, pool) = spawn_test_server(None).await;
     let (base, _) = spawn_test_server(Some(secret)).await;
@@ -1248,4 +1249,577 @@ async fn approval_gate_hides_unapproved_and_force_retired_and_drives_admin_lifec
         .await;
 
     outcome.expect("approval_gate_hides_unapproved_and_force_retired_and_drives_admin_lifecycle failed");
+}
+
+#[tokio::test]
+async fn publishing_policy_manual_autopilot_open_roundtrip_and_preview() {
+    let _guard = outbox_test_mutex().lock().await;
+    let secret = "cutover-policy-secret";
+    let (base, pool) = spawn_test_server(Some(secret)).await;
+    let client = Client::new();
+    let now = Utc::now();
+
+    let ev_approved = Uuid::new_v4();
+    let ev_crisis_hi = Uuid::new_v4();
+    let ev_crisis_runner_up = Uuid::new_v4();
+    let ev_trend = Uuid::new_v4();
+    let ev_retired = Uuid::new_v4();
+    let cl_crisis_hi = Uuid::new_v4();
+    let cl_trend = Uuid::new_v4();
+    let alert_crisis_hi = Uuid::new_v4();
+    let alert_runner_up = Uuid::new_v4();
+    let all_evs = vec![
+        ev_approved,
+        ev_crisis_hi,
+        ev_crisis_runner_up,
+        ev_trend,
+        ev_retired,
+    ];
+    let all_clusters = vec![cl_crisis_hi, cl_trend];
+    let all_alerts = vec![alert_crisis_hi, alert_runner_up];
+    let fixture_articles: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+    let fixture_articles_cleanup = fixture_articles.clone();
+    let max_seq_before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM realtime_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let pool_t = pool.clone();
+    let outcome = tokio::spawn(async move {
+        for (id, tier, corr, srcs, score, approved, force_retired, status) in [
+            (ev_approved, "trending", 50.0_f64, 2, 100.0_f64, true, false, "developing"),
+            (ev_crisis_hi, "crisis", 88.0_f64, 6, 99999.0_f64, false, false, "developing"),
+            (ev_crisis_runner_up, "crisis", 84.0_f64, 5, 500.0_f64, false, false, "monitoring"),
+            (ev_trend, "trending", 92.0_f64, 7, 99998.0_f64, false, false, "developing"),
+            (ev_retired, "crisis", 95.0_f64, 9, 99999.5_f64, false, true, "archived"),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO developing_events (
+                    id, status, sensitivity_tier, primary_category,
+                    title_en, title_bn, situation_summary_en, situation_summary_bn,
+                    primary_district_id, started_at, last_development_at,
+                    max_corroboration_index, unique_original_sources_count, spotlight_score,
+                    is_approved, is_force_retired
+                )
+                VALUES (
+                    $1, $8, $2, 'civic',
+                    $9, 'নীতি পরীক্ষা', 'Summary EN', 'সারাংশ বাংলা',
+                    'BD3026', $3, $3, $4, $5, $6, $7, $10
+                )
+                "#,
+            )
+            .bind(id)
+            .bind(tier)
+            .bind(now)
+            .bind(rust_decimal::Decimal::from_f64_retain(corr).unwrap())
+            .bind(srcs)
+            .bind(rust_decimal::Decimal::from_f64_retain(score).unwrap())
+            .bind(approved)
+            .bind(status)
+            .bind(format!("Policy Test {id}"))
+            .bind(force_retired)
+            .execute(&pool_t)
+            .await
+            .expect("insert policy fixture event");
+        }
+
+        let empty_fa = json!([]);
+        insert_cluster(
+            &pool_t,
+            &ClusterFixture {
+                id: cl_crisis_hi,
+                district_id: Some("BD3026"),
+                location_precision: "District-wide",
+                content_type: "news",
+                event_time: now,
+                developing_event_id: Some(ev_crisis_hi),
+                lon_lat: Some((90.4125, 23.8103)),
+                fact_attributions: &empty_fa,
+            },
+        )
+        .await;
+        sqlx::query("UPDATE news_clusters SET corroboration_index = 88.00 WHERE id = $1")
+            .bind(cl_crisis_hi)
+            .execute(&pool_t)
+            .await
+            .expect("set cl_crisis_hi corroboration_index");
+        let outlet_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM outlets ORDER BY id ASC LIMIT 4")
+                .fetch_all(&pool_t)
+                .await
+                .expect("fetch 4 outlets");
+        assert_eq!(outlet_ids.len(), 4, "need at least 4 seeded outlets");
+        for (aid, oid) in fixture_articles.iter().zip(outlet_ids.iter()) {
+            sqlx::query(
+                r#"
+                INSERT INTO news_articles (
+                    id, outlet_id, url, title, title_norm, body, body_norm,
+                    language, published_time, minhash_sig, cluster_id, is_wire_duplicate
+                )
+                VALUES (
+                    $1, $2, $3, 'Policy Fixture', 'policy fixture', 'Body text', 'body text',
+                    'en', $4, $5, $6, FALSE
+                )
+                "#,
+            )
+            .bind(aid)
+            .bind(oid)
+            .bind(format!("https://example.test/policy-fixture/{aid}"))
+            .bind(now)
+            .bind(vec![0u8; 8])
+            .bind(cl_crisis_hi)
+            .execute(&pool_t)
+            .await
+            .expect("insert fixture news_article");
+        }
+        insert_cluster(
+            &pool_t,
+            &ClusterFixture {
+                id: cl_trend,
+                district_id: Some("BD3026"),
+                location_precision: "District-wide",
+                content_type: "news",
+                event_time: now,
+                developing_event_id: Some(ev_trend),
+                lon_lat: Some((90.4125, 23.8103)),
+                fact_attributions: &empty_fa,
+            },
+        )
+        .await;
+
+        for (alert_id, ev_id) in [
+            (alert_crisis_hi, ev_crisis_hi),
+            (alert_runner_up, ev_crisis_runner_up),
+        ] {
+            sqlx::query(
+                r#"
+                INSERT INTO alerts (
+                    id, source_id, external_id, alert_category, severity, urgency, certainty,
+                    is_high_priority, headline_en, headline_bn, summary_en, summary_bn,
+                    location_precision, issued_at, is_active
+                )
+                VALUES (
+                    $1, 'news-incident-alerts', $2, 'multi_hazard', 'severe', 'immediate', 'observed',
+                    TRUE, 'Policy Alert EN', 'নীতি সতর্কতা', 'Summary EN', 'সারাংশ',
+                    'National', $3, TRUE
+                )
+                "#,
+            )
+            .bind(alert_id)
+            .bind(format!("event:{ev_id}"))
+            .bind(now)
+            .execute(&pool_t)
+            .await
+            .expect("insert policy alert");
+        }
+
+        // 1. Default GET policy
+        let get_pol: Value = client
+            .get(format!("{base}/api/v1/admin/news/events/policy"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(get_pol["policy"]["mode"], "manual");
+
+        // 2. Auth and validation errors on PATCH /policy
+        let wrong_key = client
+            .patch(format!("{base}/api/v1/admin/news/events/policy"))
+            .header("Authorization", "Bearer wrong-key")
+            .json(&json!({ "mode": "open" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_key.status(), StatusCode::UNAUTHORIZED);
+
+        for invalid_body in [
+            json!({ "mode": "bogus" }),
+            json!({ "min_corroboration": 101 }),
+            json!({ "min_corroboration": -1 }),
+            json!({ "min_sources": 0 }),
+            json!({ "max_auto_live": 51 }),
+        ] {
+            let bad = client
+                .patch(format!("{base}/api/v1/admin/news/events/policy"))
+                .header("Authorization", format!("Bearer {secret}"))
+                .json(&invalid_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "expected 400 for {invalid_body}");
+        }
+
+        // 3. Preview autopilot (crisis only, cap 1) does NOT persist
+        let preview_resp = client
+            .post(format!("{base}/api/v1/admin/news/events/policy/preview"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({
+                "mode": "autopilot",
+                "allow_crisis": true,
+                "allow_trending": false,
+                "min_corroboration": 75,
+                "min_sources": 4,
+                "max_auto_live": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let preview_body: Value = preview_resp.json().await.unwrap();
+        assert_eq!(preview_body["preview"]["auto_live"], 1);
+
+        let still_manual: String =
+            sqlx::query_scalar("SELECT mode FROM developing_event_policy WHERE id = 1")
+                .fetch_one(&pool_t)
+                .await
+                .unwrap();
+        assert_eq!(still_manual, "manual");
+
+        // 4. Apply autopilot (cap 1) -> ev_crisis_hi live across list/detail/pin/clusters/facets/trace
+        let patch_auto: Value = client
+            .patch(format!("{base}/api/v1/admin/news/events/policy"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({
+                "mode": "autopilot",
+                "allow_crisis": true,
+                "allow_trending": false,
+                "min_corroboration": 75,
+                "min_sources": 4,
+                "max_auto_live": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patch_auto["policy"]["mode"], "autopilot");
+
+        let pub_list_auto: Value = client
+            .get(format!("{base}/api/v1/news/events?limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let auto_str = pub_list_auto.to_string();
+        assert!(auto_str.contains(&ev_approved.to_string()));
+        assert!(auto_str.contains(&ev_crisis_hi.to_string()));
+        assert!(!auto_str.contains(&ev_crisis_runner_up.to_string()));
+        assert!(!auto_str.contains(&ev_trend.to_string()));
+        assert!(!auto_str.contains(&ev_retired.to_string()));
+
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/news/events/{ev_crisis_hi}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/news/events/{ev_trend}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let pin_auto: Value = client
+            .get(format!("{base}/api/v1/pins/news/{cl_crisis_hi}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pin_auto["developing_event_id"], ev_crisis_hi.to_string());
+
+        let clusters_auto: Value = client
+            .get(format!("{base}/api/v1/news/clusters?developing_only=true&limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let clusters_auto_str = clusters_auto.to_string();
+        assert!(clusters_auto_str.contains(&cl_crisis_hi.to_string()));
+        assert!(!clusters_auto_str.contains(&cl_trend.to_string()));
+
+        let facets_auto: Value = client
+            .get(format!("{base}/api/v1/news/facets?developing_only=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let facets_auto_total = facets_auto["total_count"].as_i64().unwrap();
+        assert!(facets_auto_total >= 1);
+
+        let trace_hi_auto: Value = client
+            .get(format!("{base}/api/v1/news/clusters/{cl_crisis_hi}/trace"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(trace_hi_auto["developing_event"]["id"], ev_crisis_hi.to_string());
+
+        let trace_trend_auto: Value = client
+            .get(format!("{base}/api/v1/news/clusters/{cl_trend}/trace"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(trace_trend_auto["developing_event"].is_null());
+
+        let admin_live_auto: Value = client
+            .get(format!("{base}/api/v1/admin/news/events?review_state=live&limit=50"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_live_auto["counts"]["auto_live"], 1);
+        let auto_item = admin_live_auto["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == ev_crisis_hi.to_string())
+            .expect("auto-live crisis event must appear in Live tab");
+        assert_eq!(auto_item["is_effective_live"], true);
+        assert_eq!(auto_item["live_reason"], "autopilot");
+        assert_eq!(auto_item["is_approved"], false);
+
+        // 5. Autopilot backfill + eviction via PATCH /{event_id}
+        let max_seq_bf: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM realtime_outbox")
+                .fetch_one(&pool_t)
+                .await
+                .unwrap();
+        let retire_hi = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_crisis_hi}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "is_force_retired": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retire_hi.status(), StatusCode::OK);
+
+        let backfill_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM realtime_outbox WHERE seq > $1 AND event_type = 'developing_event_upserted' AND payload->>'id' = $2",
+        )
+        .bind(max_seq_bf)
+        .bind(ev_crisis_runner_up.to_string())
+        .fetch_one(&pool_t)
+        .await
+        .unwrap();
+        assert!(backfill_cnt >= 1, "backfill must emit developing_event_upserted for runner-up");
+
+        let hi_alert_after_retire: bool =
+            sqlx::query_scalar("SELECT is_active FROM alerts WHERE id = $1")
+                .bind(alert_crisis_hi)
+                .fetch_one(&pool_t)
+                .await
+                .unwrap();
+        assert!(!hi_alert_after_retire);
+
+        // Restore ev_crisis_hi as unapproved (recomputed developing+crisis score > 500.0) -> evicts runner-up
+        sqlx::query("UPDATE alerts SET is_active = TRUE WHERE id = $1")
+            .bind(alert_runner_up)
+            .execute(&pool_t)
+            .await
+            .unwrap();
+        let max_seq_ev: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM realtime_outbox")
+                .fetch_one(&pool_t)
+                .await
+                .unwrap();
+        let restore_hi = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_crisis_hi}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({
+                "is_force_retired": false,
+                "status": "developing",
+                "is_approved": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restore_hi.status(), StatusCode::OK);
+
+        let evicted_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM realtime_outbox WHERE seq > $1 AND event_type = 'developing_event_retired' AND payload->>'id' = $2",
+        )
+        .bind(max_seq_ev)
+        .bind(ev_crisis_runner_up.to_string())
+        .fetch_one(&pool_t)
+        .await
+        .unwrap();
+        assert!(evicted_cnt >= 1, "eviction must emit developing_event_retired for runner-up");
+
+        let runner_alert_after_evict: bool =
+            sqlx::query_scalar("SELECT is_active FROM alerts WHERE id = $1")
+                .bind(alert_runner_up)
+                .fetch_one(&pool_t)
+                .await
+                .unwrap();
+        assert!(!runner_alert_after_evict, "eviction must retire active event alert");
+
+        // 6. Open mode -> ev_trend appears across detail/list/clusters/facets/trace; ev_retired stays hidden
+        let _ = client
+            .patch(format!("{base}/api/v1/admin/news/events/policy"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "mode": "open" }))
+            .send()
+            .await
+            .unwrap();
+
+        let pub_list_open: Value = client
+            .get(format!("{base}/api/v1/news/events?limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let open_str = pub_list_open.to_string();
+        assert!(open_str.contains(&ev_approved.to_string()));
+        assert!(open_str.contains(&ev_crisis_hi.to_string()));
+        assert!(open_str.contains(&ev_trend.to_string()));
+        assert!(!open_str.contains(&ev_retired.to_string()));
+
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/news/events/{ev_trend}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let clusters_open: Value = client
+            .get(format!("{base}/api/v1/news/clusters?developing_only=true&limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(clusters_open.to_string().contains(&cl_trend.to_string()));
+
+        let facets_open: Value = client
+            .get(format!("{base}/api/v1/news/facets?developing_only=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let facets_open_total = facets_open["total_count"].as_i64().unwrap();
+        assert!(facets_open_total > facets_auto_total);
+
+        let trace_trend_open: Value = client
+            .get(format!("{base}/api/v1/news/clusters/{cl_trend}/trace"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(trace_trend_open["developing_event"]["id"], ev_trend.to_string());
+
+        // 7. Back to manual -> retires active alert and emits developing_event_retired for ev_crisis_hi
+        sqlx::query("UPDATE alerts SET is_active = TRUE WHERE id = $1")
+            .bind(alert_crisis_hi)
+            .execute(&pool_t)
+            .await
+            .unwrap();
+        let _ = client
+            .patch(format!("{base}/api/v1/admin/news/events/policy"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "mode": "manual" }))
+            .send()
+            .await
+            .unwrap();
+
+        let hi_alert_after_manual: bool =
+            sqlx::query_scalar("SELECT is_active FROM alerts WHERE id = $1")
+                .bind(alert_crisis_hi)
+                .fetch_one(&pool_t)
+                .await
+                .unwrap();
+        assert!(!hi_alert_after_manual, "PATCH /policy to manual must retire active event alert");
+
+        let pub_list_manual: Value = client
+            .get(format!("{base}/api/v1/news/events?limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let manual_str = pub_list_manual.to_string();
+        assert!(manual_str.contains(&ev_approved.to_string()));
+        assert!(!manual_str.contains(&ev_crisis_hi.to_string()));
+        assert!(!manual_str.contains(&ev_trend.to_string()));
+
+        let retired_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM realtime_outbox WHERE seq > $1 AND event_type = 'developing_event_retired' AND payload->>'id' = $2",
+        )
+        .bind(max_seq_before)
+        .bind(ev_crisis_hi.to_string())
+        .fetch_one(&pool_t)
+        .await
+        .unwrap();
+        assert!(retired_cnt >= 1);
+    })
+    .await;
+
+    let _ = sqlx::query(
+        "UPDATE developing_event_policy \
+         SET mode='manual', allow_crisis=TRUE, allow_trending=FALSE, \
+             min_corroboration=75.00, min_sources=4, max_auto_live=5 \
+         WHERE id = 1",
+    )
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM alerts WHERE id = ANY($1)")
+        .bind(&all_alerts)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM realtime_outbox WHERE seq > $1")
+        .bind(max_seq_before)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM news_articles WHERE id = ANY($1)")
+        .bind(&fixture_articles_cleanup)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM news_clusters WHERE id = ANY($1)")
+        .bind(&all_clusters)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM developing_events WHERE id = ANY($1)")
+        .bind(&all_evs)
+        .execute(&pool)
+        .await;
+
+    outcome.expect("publishing_policy_manual_autopilot_open_roundtrip_and_preview failed");
 }

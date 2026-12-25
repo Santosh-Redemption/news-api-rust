@@ -410,6 +410,16 @@ pub async fn hydrate_pin_details(
     news_portal_base_url: &str,
     rows: &[ClusterDetailRow],
 ) -> Result<Vec<NewsPinDetail>, sqlx::Error> {
+    hydrate_pin_details_with_filter(pool, news_portal_base_url, rows, None).await
+}
+
+/// Batch-hydrate `NewsPinDetail` payloads, optionally reusing a pre-resolved developing filter.
+pub async fn hydrate_pin_details_with_filter(
+    pool: &PgPool,
+    news_portal_base_url: &str,
+    rows: &[ClusterDetailRow],
+    developing_filter: Option<&EffectiveDevelopingFilter>,
+) -> Result<Vec<NewsPinDetail>, sqlx::Error> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -473,13 +483,40 @@ pub async fn hydrate_pin_details(
 
     let mut events_by_id: HashMap<Uuid, (String, String)> = HashMap::with_capacity(event_ids.len());
     if !event_ids.is_empty() {
-        let ev_rows = sqlx::query_as::<_, EventTitleRow>(
-            "SELECT id, title_en, title_bn FROM developing_events \
-             WHERE id = ANY($1) AND is_approved = TRUE AND is_force_retired = FALSE",
-        )
-        .bind(&event_ids)
-        .fetch_all(pool)
-        .await?;
+        let owned_filter;
+        let filter = match developing_filter {
+            Some(f) => f,
+            None => {
+                owned_filter = resolve_effective_developing_filter(pool).await?.1;
+                &owned_filter
+            }
+        };
+        let mut ev_qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT id, title_en, title_bn FROM developing_events WHERE id = ANY(",
+        );
+        ev_qb.push_bind(event_ids);
+        ev_qb.push(") AND is_force_retired = FALSE");
+        match filter {
+            EffectiveDevelopingFilter::Manual => {
+                ev_qb.push(" AND is_approved = TRUE");
+            }
+            EffectiveDevelopingFilter::Open => {}
+            EffectiveDevelopingFilter::Autopilot(auto_ids) => {
+                if auto_ids.is_empty() {
+                    ev_qb.push(" AND is_approved = TRUE");
+                } else {
+                    ev_qb.push(
+                        " AND (is_approved = TRUE OR (status IN ('developing', 'monitoring') AND id = ANY(",
+                    );
+                    ev_qb.push_bind(auto_ids.clone());
+                    ev_qb.push(")))");
+                }
+            }
+        }
+        let ev_rows = ev_qb
+            .build_query_as::<EventTitleRow>()
+            .fetch_all(pool)
+            .await?;
         for ev in ev_rows {
             events_by_id.insert(ev.id, (ev.title_en, ev.title_bn));
         }
@@ -635,6 +672,168 @@ pub async fn get_alert_by_id(pool: &PgPool, alert_id: Uuid) -> Result<Option<Ale
         .await
 }
 
+/// Singleton row from `developing_event_policy` controlling public visibility rules.
+#[derive(Debug, Clone, FromRow)]
+pub struct DevelopingEventPolicyRow {
+    pub mode: String,
+    pub allow_crisis: bool,
+    pub allow_trending: bool,
+    pub min_corroboration: Decimal,
+    pub min_sources: i32,
+    pub max_auto_live: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for DevelopingEventPolicyRow {
+    fn default() -> Self {
+        Self {
+            mode: "manual".to_owned(),
+            allow_crisis: true,
+            allow_trending: false,
+            min_corroboration: Decimal::new(7500, 2),
+            min_sources: 4,
+            max_auto_live: 5,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+/// Resolved visibility filter derived from `developing_event_policy` (id = 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum EffectiveDevelopingFilter {
+    #[default]
+    Manual,
+    Open,
+    Autopilot(Vec<Uuid>),
+}
+
+/// Fetch singleton `developing_event_policy` row (id = 1), defaulting to `manual` if missing.
+pub async fn get_developing_event_policy<'e, E>(
+    executor: E,
+) -> Result<DevelopingEventPolicyRow, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    let row = sqlx::query_as::<_, DevelopingEventPolicyRow>(
+        r#"
+        SELECT mode, allow_crisis, allow_trending, min_corroboration,
+               min_sources, max_auto_live, updated_at
+        FROM developing_event_policy
+        WHERE id = 1
+        "#,
+    )
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.unwrap_or_default())
+}
+
+/// Return top-N unapproved active event IDs auto-published under `autopilot`.
+pub async fn list_auto_live_event_ids<'e, E>(
+    executor: E,
+    policy: &DevelopingEventPolicyRow,
+) -> Result<Vec<Uuid>, sqlx::Error>
+where
+    E: Executor<'e, Database = Postgres>,
+{
+    if policy.mode != "autopilot" {
+        return Ok(Vec::new());
+    }
+    let mut allowed_tiers: Vec<&'static str> = Vec::with_capacity(2);
+    if policy.allow_crisis {
+        allowed_tiers.push("crisis");
+    }
+    if policy.allow_trending {
+        allowed_tiers.push("trending");
+    }
+    if allowed_tiers.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar::<_, Uuid>(
+        r#"
+        SELECT id
+        FROM developing_events
+        WHERE is_approved = FALSE
+          AND is_force_retired = FALSE
+          AND status IN ('developing', 'monitoring')
+          AND sensitivity_tier = ANY($1)
+          AND max_corroboration_index >= $2
+          AND unique_original_sources_count >= $3
+        ORDER BY spotlight_score DESC, last_development_at DESC, id ASC
+        LIMIT $4
+        "#,
+    )
+    .bind(&allowed_tiers)
+    .bind(policy.min_corroboration)
+    .bind(policy.min_sources)
+    .bind(i64::from(policy.max_auto_live))
+    .fetch_all(executor)
+    .await
+}
+
+/// Resolve the active `EffectiveDevelopingFilter` from the singleton DB policy row.
+pub async fn resolve_effective_developing_filter(
+    pool: &PgPool,
+) -> Result<(DevelopingEventPolicyRow, EffectiveDevelopingFilter), sqlx::Error> {
+    let policy = get_developing_event_policy(pool).await?;
+    let filter = match policy.mode.as_str() {
+        "open" => EffectiveDevelopingFilter::Open,
+        "autopilot" => {
+            let ids = list_auto_live_event_ids(pool, &policy).await?;
+            EffectiveDevelopingFilter::Autopilot(ids)
+        }
+        _ => EffectiveDevelopingFilter::Manual,
+    };
+    Ok((policy, filter))
+}
+
+/// Resolve `EffectiveDevelopingFilter` using an existing connection or transaction.
+pub async fn resolve_effective_developing_filter_on(
+    conn: &mut sqlx::PgConnection,
+) -> Result<(DevelopingEventPolicyRow, EffectiveDevelopingFilter), sqlx::Error> {
+    let policy = get_developing_event_policy(&mut *conn).await?;
+    let filter = match policy.mode.as_str() {
+        "open" => EffectiveDevelopingFilter::Open,
+        "autopilot" => {
+            let ids = list_auto_live_event_ids(&mut *conn, &policy).await?;
+            EffectiveDevelopingFilter::Autopilot(ids)
+        }
+        _ => EffectiveDevelopingFilter::Manual,
+    };
+    Ok((policy, filter))
+}
+
+/// Fetch active non-force-retired event IDs publicly visible under `policy`, ordered by spotlight rank.
+pub async fn list_effective_live_event_ids_on(
+    conn: &mut sqlx::PgConnection,
+    policy: &DevelopingEventPolicyRow,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "SELECT id FROM developing_events \
+         WHERE is_force_retired = FALSE AND status IN ('developing', 'monitoring')",
+    );
+    match policy.mode.as_str() {
+        "open" => {}
+        "autopilot" => {
+            let auto_ids = list_auto_live_event_ids(&mut *conn, policy).await?;
+            if auto_ids.is_empty() {
+                qb.push(" AND is_approved = TRUE");
+            } else {
+                qb.push(" AND (is_approved = TRUE OR id = ANY(");
+                qb.push_bind(auto_ids);
+                qb.push("))");
+            }
+        }
+        _ => {
+            qb.push(" AND is_approved = TRUE");
+        }
+    }
+    qb.push(
+        " ORDER BY is_pinned_spotlight DESC, pinned_at DESC NULLS LAST, \
+         spotlight_score DESC, last_development_at DESC, id ASC",
+    );
+    qb.build_query_scalar::<Uuid>().fetch_all(&mut *conn).await
+}
+
 /// Return active (`developing`/`monitoring`) developing events and optional recent (14-day) retired events.
 pub async fn list_active_developing_events(
     pool: &PgPool,
@@ -642,11 +841,25 @@ pub async fn list_active_developing_events(
     limit: i64,
     tier: Option<&str>,
 ) -> Result<(Vec<DevelopingEventRow>, Vec<DevelopingEventRow>), sqlx::Error> {
+    let (_policy, filter) = resolve_effective_developing_filter(pool).await?;
+
     let mut active_qb: QueryBuilder<Postgres> = QueryBuilder::new(DEVELOPING_EVENT_SELECT_SQL);
-    active_qb.push(
-        " WHERE status IN ('developing', 'monitoring') \
-         AND is_force_retired = FALSE AND is_approved = TRUE",
-    );
+    active_qb.push(" WHERE status IN ('developing', 'monitoring') AND is_force_retired = FALSE");
+    match &filter {
+        EffectiveDevelopingFilter::Manual => {
+            active_qb.push(" AND is_approved = TRUE");
+        }
+        EffectiveDevelopingFilter::Open => {}
+        EffectiveDevelopingFilter::Autopilot(auto_ids) => {
+            if auto_ids.is_empty() {
+                active_qb.push(" AND is_approved = TRUE");
+            } else {
+                active_qb.push(" AND (is_approved = TRUE OR id = ANY(");
+                active_qb.push_bind(auto_ids.clone());
+                active_qb.push("))");
+            }
+        }
+    }
     if let Some(t) = tier {
         active_qb.push(" AND sensitivity_tier = ");
         active_qb.push_bind(t);
@@ -669,10 +882,13 @@ pub async fn list_active_developing_events(
     let mut recent_qb: QueryBuilder<Postgres> = QueryBuilder::new(DEVELOPING_EVENT_SELECT_SQL);
     recent_qb.push(
         " WHERE status IN ('resolved', 'archived') \
-         AND is_force_retired = FALSE AND is_approved = TRUE \
+         AND is_force_retired = FALSE \
          AND last_development_at >= ",
     );
     recent_qb.push_bind(cutoff);
+    if !matches!(filter, EffectiveDevelopingFilter::Open) {
+        recent_qb.push(" AND is_approved = TRUE");
+    }
     if let Some(t) = tier {
         recent_qb.push(" AND sensitivity_tier = ");
         recent_qb.push_bind(t);
@@ -694,12 +910,28 @@ pub async fn get_developing_event_with_clusters(
     pool: &PgPool,
     event_id: Uuid,
 ) -> Result<Option<(DevelopingEventRow, Vec<ClusterDetailRow>)>, sqlx::Error> {
-    let ev_sql = format!(
-        "{DEVELOPING_EVENT_SELECT_SQL} \
-         WHERE id = $1 AND is_approved = TRUE AND is_force_retired = FALSE"
-    );
-    let Some(event) = sqlx::query_as::<_, DevelopingEventRow>(sqlx::AssertSqlSafe(ev_sql))
-        .bind(event_id)
+    let (_policy, filter) = resolve_effective_developing_filter(pool).await?;
+    let mut ev_qb: QueryBuilder<Postgres> = QueryBuilder::new(DEVELOPING_EVENT_SELECT_SQL);
+    ev_qb.push(" WHERE id = ");
+    ev_qb.push_bind(event_id);
+    ev_qb.push(" AND is_force_retired = FALSE");
+    match filter {
+        EffectiveDevelopingFilter::Manual => {
+            ev_qb.push(" AND is_approved = TRUE");
+        }
+        EffectiveDevelopingFilter::Open => {}
+        EffectiveDevelopingFilter::Autopilot(auto_ids) => {
+            if auto_ids.is_empty() {
+                ev_qb.push(" AND is_approved = TRUE");
+            } else {
+                ev_qb.push(" AND (is_approved = TRUE OR (status IN ('developing', 'monitoring') AND id = ANY(");
+                ev_qb.push_bind(auto_ids);
+                ev_qb.push(")))");
+            }
+        }
+    }
+    let Some(event) = ev_qb
+        .build_query_as::<DevelopingEventRow>()
         .fetch_optional(pool)
         .await?
     else {

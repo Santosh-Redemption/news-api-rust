@@ -10,6 +10,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::bangla::normalize_bangla;
+use crate::db::repo::EffectiveDevelopingFilter;
 use crate::search::filter::{coverage_count_sql, local_only_sql};
 
 pub const RRF_K: f64 = 60.0;
@@ -41,6 +42,7 @@ pub struct SearchPreFilter {
     pub local_only: bool,
     pub travel_alerts_only: bool,
     pub developing_only: bool,
+    pub developing_filter: EffectiveDevelopingFilter,
     pub language: Option<String>,
     pub outlet_ids: Vec<String>,
     pub exclude_national: bool,
@@ -65,6 +67,7 @@ impl Default for SearchPreFilter {
             local_only: false,
             travel_alerts_only: false,
             developing_only: false,
+            developing_filter: EffectiveDevelopingFilter::Manual,
             language: None,
             outlet_ids: Vec::new(),
             exclude_national: false,
@@ -250,9 +253,25 @@ pub fn push_search_pre_filter(
             "EXISTS (SELECT 1 FROM developing_events de_f \
              WHERE de_f.id = {alias}.developing_event_id \
              AND de_f.status IN ('developing', 'monitoring') \
-             AND de_f.is_force_retired IS FALSE \
-             AND de_f.is_approved IS TRUE)"
+             AND de_f.is_force_retired IS FALSE"
         ));
+        match &filters.developing_filter {
+            EffectiveDevelopingFilter::Manual => {
+                qb.push(" AND de_f.is_approved IS TRUE)");
+            }
+            EffectiveDevelopingFilter::Open => {
+                qb.push(")");
+            }
+            EffectiveDevelopingFilter::Autopilot(auto_ids) => {
+                if auto_ids.is_empty() {
+                    qb.push(" AND de_f.is_approved IS TRUE)");
+                } else {
+                    qb.push(" AND (de_f.is_approved IS TRUE OR de_f.id = ANY(");
+                    qb.push_bind(auto_ids.clone());
+                    qb.push(")))");
+                }
+            }
+        }
     }
 
     if let Some(ref lang) = filters.language {

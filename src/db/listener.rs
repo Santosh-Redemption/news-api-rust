@@ -95,16 +95,29 @@ async fn listen_once(
             res = listener.try_recv() => res?,
         };
 
+        let mut saw_policy_update = false;
         match maybe_notification {
-            Some(_) => {
+            Some(notification) => {
+                if notification.payload() == "policy_updated" {
+                    saw_policy_update = true;
+                }
                 // Coalesce any buffered burst notifications into a single outbox query.
-                while listener.next_buffered().is_some() {}
+                while let Some(buffered) = listener.next_buffered() {
+                    if buffered.payload() == "policy_updated" {
+                        saw_policy_update = true;
+                    }
+                }
             }
             None => {
                 tracing::info!(
                     "Postgres LISTEN connection reconnected; draining missed outbox rows"
                 );
             }
+        }
+
+        if saw_policy_update {
+            caches.invalidate_events_mutation();
+            caches.alerts_overlay.invalidate_all();
         }
 
         drain_outbox(pool, caches, sse_hub, cur_seq).await?;

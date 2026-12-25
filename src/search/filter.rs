@@ -8,6 +8,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use sqlx::{Postgres, QueryBuilder};
 
+use crate::db::repo::EffectiveDevelopingFilter;
 use crate::error::ApiError;
 use crate::search::rrf::SearchPreFilter;
 use crate::time::{bst_day_bounds, parse_bst_date};
@@ -59,6 +60,7 @@ pub struct ParsedClusterFilters {
     pub local_only: bool,
     pub travel_alerts_only: bool,
     pub developing_only: bool,
+    pub developing_filter: EffectiveDevelopingFilter,
     pub language: Option<String>,
     pub outlet_ids: Vec<String>,
     pub q: Option<String>,
@@ -66,7 +68,7 @@ pub struct ParsedClusterFilters {
 }
 
 impl ParsedClusterFilters {
-    /// Deterministic canonical cache key representing all 22 normalized filter fields.
+    /// Deterministic canonical cache key representing all normalized filter fields.
     pub fn cache_key_string(&self) -> String {
         let mut precisions = self.precisions.clone();
         precisions.sort();
@@ -76,6 +78,19 @@ impl ParsedClusterFilters {
         content_types.sort();
         let mut outlet_ids = self.outlet_ids.clone();
         outlet_ids.sort();
+        let developing_filter_key = if self.developing_only {
+            match &self.developing_filter {
+                EffectiveDevelopingFilter::Manual => Some(serde_json::json!(["manual"])),
+                EffectiveDevelopingFilter::Open => Some(serde_json::json!(["open"])),
+                EffectiveDevelopingFilter::Autopilot(ids) => {
+                    let mut sorted_ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+                    sorted_ids.sort();
+                    Some(serde_json::json!(["autopilot", sorted_ids]))
+                }
+            }
+        } else {
+            None
+        };
 
         serde_json::json!([
             precisions,
@@ -96,6 +111,7 @@ impl ParsedClusterFilters {
             self.local_only,
             self.travel_alerts_only,
             self.developing_only,
+            developing_filter_key,
             self.language,
             outlet_ids,
             self.q,
@@ -285,6 +301,7 @@ pub fn parse_cluster_filters(
         local_only,
         travel_alerts_only,
         developing_only,
+        developing_filter: EffectiveDevelopingFilter::Manual,
         language: parsed_lang,
         outlet_ids,
         q: trim_non_empty(q),
@@ -544,9 +561,25 @@ pub fn push_cluster_conditions(
             "EXISTS (SELECT 1 FROM developing_events de_f \
              WHERE de_f.id = {alias}.developing_event_id \
              AND de_f.status IN ('developing', 'monitoring') \
-             AND de_f.is_force_retired IS FALSE \
-             AND de_f.is_approved IS TRUE)"
+             AND de_f.is_force_retired IS FALSE"
         ));
+        match &parsed.developing_filter {
+            EffectiveDevelopingFilter::Manual => {
+                qb.push(" AND de_f.is_approved IS TRUE)");
+            }
+            EffectiveDevelopingFilter::Open => {
+                qb.push(")");
+            }
+            EffectiveDevelopingFilter::Autopilot(auto_ids) => {
+                if auto_ids.is_empty() {
+                    qb.push(" AND de_f.is_approved IS TRUE)");
+                } else {
+                    qb.push(" AND (de_f.is_approved IS TRUE OR de_f.id = ANY(");
+                    qb.push_bind(auto_ids.clone());
+                    qb.push(")))");
+                }
+            }
+        }
     }
 
     if skip_dimension != Some("language")
@@ -600,6 +633,7 @@ pub fn to_search_pre_filter(
         local_only: parsed.local_only,
         travel_alerts_only: parsed.travel_alerts_only,
         developing_only: parsed.developing_only,
+        developing_filter: parsed.developing_filter.clone(),
         language: parsed.language.clone(),
         outlet_ids: parsed.outlet_ids.clone(),
         exclude_national: parsed.exclude_national,
