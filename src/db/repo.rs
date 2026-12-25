@@ -119,6 +119,8 @@ SELECT
     is_pinned_spotlight,
     pinned_at,
     is_force_retired,
+    is_approved,
+    approved_at,
     is_manual_title,
     is_manual_summary,
     current_revision_no,
@@ -226,6 +228,8 @@ pub struct DevelopingEventRow {
     pub is_pinned_spotlight: bool,
     pub pinned_at: Option<DateTime<Utc>>,
     pub is_force_retired: bool,
+    pub is_approved: bool,
+    pub approved_at: Option<DateTime<Utc>>,
     pub is_manual_title: bool,
     pub is_manual_summary: bool,
     pub current_revision_no: i32,
@@ -470,7 +474,8 @@ pub async fn hydrate_pin_details(
     let mut events_by_id: HashMap<Uuid, (String, String)> = HashMap::with_capacity(event_ids.len());
     if !event_ids.is_empty() {
         let ev_rows = sqlx::query_as::<_, EventTitleRow>(
-            "SELECT id, title_en, title_bn FROM developing_events WHERE id = ANY($1)",
+            "SELECT id, title_en, title_bn FROM developing_events \
+             WHERE id = ANY($1) AND is_approved = TRUE AND is_force_retired = FALSE",
         )
         .bind(&event_ids)
         .fetch_all(pool)
@@ -638,7 +643,10 @@ pub async fn list_active_developing_events(
     tier: Option<&str>,
 ) -> Result<(Vec<DevelopingEventRow>, Vec<DevelopingEventRow>), sqlx::Error> {
     let mut active_qb: QueryBuilder<Postgres> = QueryBuilder::new(DEVELOPING_EVENT_SELECT_SQL);
-    active_qb.push(" WHERE status IN ('developing', 'monitoring') AND is_force_retired = FALSE");
+    active_qb.push(
+        " WHERE status IN ('developing', 'monitoring') \
+         AND is_force_retired = FALSE AND is_approved = TRUE",
+    );
     if let Some(t) = tier {
         active_qb.push(" AND sensitivity_tier = ");
         active_qb.push_bind(t);
@@ -659,7 +667,11 @@ pub async fn list_active_developing_events(
 
     let cutoff = Utc::now() - Duration::days(14);
     let mut recent_qb: QueryBuilder<Postgres> = QueryBuilder::new(DEVELOPING_EVENT_SELECT_SQL);
-    recent_qb.push(" WHERE status IN ('resolved', 'archived') AND last_development_at >= ");
+    recent_qb.push(
+        " WHERE status IN ('resolved', 'archived') \
+         AND is_force_retired = FALSE AND is_approved = TRUE \
+         AND last_development_at >= ",
+    );
     recent_qb.push_bind(cutoff);
     if let Some(t) = tier {
         recent_qb.push(" AND sensitivity_tier = ");
@@ -682,7 +694,10 @@ pub async fn get_developing_event_with_clusters(
     pool: &PgPool,
     event_id: Uuid,
 ) -> Result<Option<(DevelopingEventRow, Vec<ClusterDetailRow>)>, sqlx::Error> {
-    let ev_sql = format!("{DEVELOPING_EVENT_SELECT_SQL} WHERE id = $1");
+    let ev_sql = format!(
+        "{DEVELOPING_EVENT_SELECT_SQL} \
+         WHERE id = $1 AND is_approved = TRUE AND is_force_retired = FALSE"
+    );
     let Some(event) = sqlx::query_as::<_, DevelopingEventRow>(sqlx::AssertSqlSafe(ev_sql))
         .bind(event_id)
         .fetch_optional(pool)

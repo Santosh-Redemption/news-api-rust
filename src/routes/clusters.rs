@@ -1006,6 +1006,12 @@ async fn load_thread_clusters(
             FROM news_clusters
             WHERE developing_event_id = $1
               AND NOT (id = ANY($2))
+              AND EXISTS (
+                  SELECT 1 FROM developing_events de
+                  WHERE de.id = $1
+                    AND de.is_approved = TRUE
+                    AND de.is_force_retired = FALSE
+              )
             ORDER BY event_time ASC, id ASC
             LIMIT $3
             "#,
@@ -1226,6 +1232,8 @@ async fn get_cluster_trace(
                 distinct_bst_days
             FROM developing_events
             WHERE id = $1
+              AND is_approved = TRUE
+              AND is_force_retired = FALSE
             "#,
         )
         .bind(dev_ev_id)

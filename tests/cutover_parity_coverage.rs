@@ -315,13 +315,13 @@ async fn admin_force_retire_expires_incident_alert_and_emits_outbox() {
             INSERT INTO developing_events (
                 id, status, sensitivity_tier, primary_category,
                 title_en, title_bn, situation_summary_en, situation_summary_bn,
-                primary_district_id, started_at, last_development_at
+                primary_district_id, started_at, last_development_at, is_approved, approved_at
             )
             VALUES (
                 $1, 'developing', 'trending', 'civic',
                 'Cutover Force Retire Event', 'কাটওভার ইভেন্ট',
                 'Summary EN', 'সারাংশ বাংলা',
-                'BD3026', $2, $2
+                'BD3026', $2, $2, TRUE, $2
             )
             "#,
         )
@@ -758,4 +758,494 @@ fn developing_events_mock_contract_json_parity() {
         }),
         "expected at least one National step with coordinates == None"
     );
+}
+
+#[tokio::test]
+async fn approval_gate_hides_unapproved_and_force_retired_and_drives_admin_lifecycle() {
+    let secret = "cutover-approval-gate-secret";
+    let (base_no_auth, pool) = spawn_test_server(None).await;
+    let (base, _) = spawn_test_server(Some(secret)).await;
+    let client = Client::new();
+
+    // Admin list fail-closed auth checks
+    let disabled_resp = client
+        .get(format!("{base_no_auth}/api/v1/admin/news/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        disabled_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let disabled_body: Value = disabled_resp.json().await.unwrap();
+    assert_eq!(disabled_body["error"]["code"], "ADMIN_DISABLED");
+
+    let unauth_resp = client
+        .get(format!("{base}/api/v1/admin/news/events"))
+        .header("Authorization", "Bearer bad-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    let ev_id = Uuid::new_v4();
+    let cluster_id = Uuid::new_v4();
+    let alert_id = Uuid::new_v4();
+    let now = Utc::now();
+    let ext_id = format!("event:{ev_id}");
+    let unique_title = format!("Approval Gate Event {}", ev_id.simple());
+    let max_seq_before: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM realtime_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let pool_t = pool.clone();
+    let title_t = unique_title.clone();
+    let outcome = tokio::spawn(async move {
+        // Seed an unapproved developing event + cluster + incident alert
+        sqlx::query(
+            r#"
+            INSERT INTO developing_events (
+                id, status, sensitivity_tier, primary_category,
+                title_en, title_bn, situation_summary_en, situation_summary_bn,
+                primary_district_id, started_at, last_development_at, is_approved
+            )
+            VALUES (
+                $1, 'developing', 'crisis', 'civic',
+                $2, 'অনুমোদন পরীক্ষা', 'Summary EN', 'সারাংশ বাংলা',
+                'BD3026', $3, $3, FALSE
+            )
+            "#,
+        )
+        .bind(ev_id)
+        .bind(&title_t)
+        .bind(now)
+        .execute(&pool_t)
+        .await
+        .expect("insert unapproved developing_event");
+
+        let empty_fa = json!([]);
+        insert_cluster(
+            &pool_t,
+            &ClusterFixture {
+                id: cluster_id,
+                district_id: None,
+                location_precision: "National",
+                content_type: "news",
+                event_time: now,
+                developing_event_id: Some(ev_id),
+                lon_lat: None,
+                fact_attributions: &empty_fa,
+            },
+        )
+        .await;
+
+        sqlx::query(
+            r#"
+            INSERT INTO alerts (
+                id, source_id, external_id, alert_category, severity, urgency, certainty,
+                is_high_priority, headline_en, headline_bn, summary_en, summary_bn,
+                location_precision, issued_at, is_active
+            )
+            VALUES (
+                $1, 'news-incident-alerts', $2, 'multi_hazard', 'severe', 'immediate', 'observed',
+                TRUE, 'Alert EN', 'সতর্কতা', 'Alert summary EN', 'সতর্কতা সারাংশ',
+                'National', $3, TRUE
+            )
+            "#,
+        )
+        .bind(alert_id)
+        .bind(&ext_id)
+        .bind(now)
+        .execute(&pool_t)
+        .await
+        .expect("insert alert");
+
+        let id_str = ev_id.to_string();
+
+        // 1. Unapproved event is hidden from all public endpoints
+        let list_val: Value = client
+            .get(format!("{base}/api/v1/news/events?include_recent=true&limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!list_val.to_string().contains(&id_str));
+
+        let detail_resp = client
+            .get(format!("{base}/api/v1/news/events/{ev_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::NOT_FOUND);
+
+        let dev_only: Value = client
+            .get(format!("{base}/api/v1/news/clusters?developing_only=true&limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!dev_only.to_string().contains(&cluster_id.to_string()));
+
+        // 2. Admin list returns pending event + no-store + counts
+        let admin_list_resp = client
+            .get(format!("{base}/api/v1/admin/news/events?review_state=pending&q={}", ev_id.simple()))
+            .header("Authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_list_resp.status(), StatusCode::OK);
+        assert_eq!(
+            admin_list_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let admin_list: Value = admin_list_resp.json().await.unwrap();
+        assert!(admin_list["counts"]["pending"].as_i64().unwrap() >= 1);
+        assert_eq!(admin_list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(admin_list["items"][0]["id"], id_str);
+        assert_eq!(admin_list["items"][0]["is_approved"], false);
+
+        // 3. Patching unapproved event without approving emits zero public outbox rows
+        let silent_patch = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "title_en": format!("{title_t} Updated") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(silent_patch.status(), StatusCode::OK);
+        let silent_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM realtime_outbox WHERE seq > $1 AND event_type LIKE 'developing_event_%'",
+        )
+        .bind(max_seq_before)
+        .fetch_one(&pool_t)
+        .await
+        .unwrap();
+        assert_eq!(silent_outbox, 0);
+
+        // 4. Approve + pin makes it public and emits developing_event_upserted
+        let approve_resp = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "is_approved": true, "is_pinned_spotlight": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+        let approved_body: Value = approve_resp.json().await.unwrap();
+        assert_eq!(approved_body["is_approved"], true);
+        assert_eq!(approved_body["is_pinned_spotlight"], true);
+        assert!(approved_body["approved_at"].is_string());
+
+        let pub_detail = client
+            .get(format!("{base}/api/v1/news/events/{ev_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_detail.status(), StatusCode::OK);
+
+        let upserted_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM realtime_outbox WHERE seq > $1 AND event_type = 'developing_event_upserted' AND payload->>'id' = $2",
+        )
+        .bind(max_seq_before)
+        .bind(&id_str)
+        .fetch_one(&pool_t)
+        .await
+        .unwrap();
+        assert_eq!(upserted_cnt, 1);
+
+        // 5. Unapprove hides event, unpins it, retires linked alert, emits developing_event_retired
+        let unapprove_resp = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "is_approved": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unapprove_resp.status(), StatusCode::OK);
+        let unapproved_body: Value = unapprove_resp.json().await.unwrap();
+        assert_eq!(unapproved_body["is_approved"], false);
+        assert_eq!(unapproved_body["is_pinned_spotlight"], false);
+
+        let alert_active: bool = sqlx::query_scalar("SELECT is_active FROM alerts WHERE id = $1")
+            .bind(alert_id)
+            .fetch_one(&pool_t)
+            .await
+            .unwrap();
+        assert!(!alert_active);
+
+        let retired_cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM realtime_outbox WHERE seq > $1 AND event_type = 'developing_event_retired' AND payload->>'id' = $2",
+        )
+        .bind(max_seq_before)
+        .bind(&id_str)
+        .fetch_one(&pool_t)
+        .await
+        .unwrap();
+        assert_eq!(retired_cnt, 1);
+
+        // 6. Approve then force-retire -> hidden from BOTH active and include_recent=true
+        let _ = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "is_approved": true, "is_force_retired": true }))
+            .send()
+            .await
+            .unwrap();
+
+        let after_retire: Value = client
+            .get(format!("{base}/api/v1/news/events?include_recent=true&limit=50"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!after_retire.to_string().contains(&id_str));
+
+        // 8. PATCH rejects whitespace-only title and keeps status='archived' when force-retired
+        let blank_patch = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "title_en": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blank_patch.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            blank_patch.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let inv_patch: Value = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "status": "developing" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inv_patch["is_force_retired"], true);
+        assert_eq!(inv_patch["status"], "archived");
+
+        // 9. GET admin list filters (review_state=retired, tier, ILIKE wildcard escaping)
+        let retired_list: Value = client
+            .get(format!(
+                "{base}/api/v1/admin/news/events?review_state=retired&tier=crisis&q={}",
+                ev_id.simple()
+            ))
+            .header("Authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(retired_list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(retired_list["items"][0]["id"], id_str);
+
+        let wildcard_miss: Value = client
+            .get(format!(
+                "{base}/api/v1/admin/news/events?review_state=all&q=%25_\\\\"
+            ))
+            .header("Authorization", format!("Bearer {secret}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wildcard_miss["items"].as_array().unwrap().len(), 0);
+
+        // 10. Pin hydration & cluster trace/thread hide unapproved sibling cluster
+        let sibling_cl_id = Uuid::new_v4();
+        let empty_fa2 = json!([]);
+        insert_cluster(
+            &pool_t,
+            &ClusterFixture {
+                id: sibling_cl_id,
+                district_id: Some("BD3026"),
+                location_precision: "District-wide",
+                content_type: "news",
+                event_time: now,
+                developing_event_id: Some(ev_id),
+                lon_lat: Some((90.4125, 23.8103)),
+                fact_attributions: &empty_fa2,
+            },
+        )
+        .await;
+
+        let pin_hidden: Value = client
+            .get(format!("{base}/api/v1/pins/news/{sibling_cl_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(pin_hidden.get("developing_event_id").is_none());
+
+        let trace_hidden: Value = client
+            .get(format!("{base}/api/v1/news/clusters/{sibling_cl_id}/trace"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(trace_hidden["developing_event"].is_null());
+        assert!(!trace_hidden["thread_clusters"].to_string().contains(&cluster_id.to_string()));
+
+        // RRF search & facets with developing_only=true exclude unapproved/force-retired event
+        let rrf_hidden: Value = client
+            .get(format!(
+                "{base}/api/v1/news/clusters?q=Cutover&developing_only=true&limit=50"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!rrf_hidden.to_string().contains(&sibling_cl_id.to_string()));
+
+        let facets_hidden: Value = client
+            .get(format!("{base}/api/v1/news/facets?developing_only=true"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(facets_hidden.is_object());
+
+        // Restore + approve -> pin hydration and trace now show developing_event
+        let _ = client
+            .patch(format!("{base}/api/v1/admin/news/events/{ev_id}"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({ "is_force_retired": false, "status": "developing", "is_approved": true }))
+            .send()
+            .await
+            .unwrap();
+
+        let pin_visible: Value = client
+            .get(format!("{base}/api/v1/pins/news/{sibling_cl_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pin_visible["developing_event_id"], id_str);
+
+        let trace_visible: Value = client
+            .get(format!("{base}/api/v1/news/clusters/{sibling_cl_id}/trace"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(trace_visible["developing_event"]["id"], id_str);
+        assert!(trace_visible["thread_clusters"].to_string().contains(&cluster_id.to_string()));
+
+        // 11. POST with is_approved=false, is_pinned_spotlight=true creates unapproved unpinned event silently
+        let post_cl_id = Uuid::new_v4();
+        let empty_fa3 = json!([]);
+        insert_cluster(
+            &pool_t,
+            &ClusterFixture {
+                id: post_cl_id,
+                district_id: None,
+                location_precision: "National",
+                content_type: "news",
+                event_time: now,
+                developing_event_id: None,
+                lon_lat: None,
+                fact_attributions: &empty_fa3,
+            },
+        )
+        .await;
+        let max_seq_post: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM realtime_outbox")
+            .fetch_one(&pool_t)
+            .await
+            .unwrap();
+        let post_resp = client
+            .post(format!("{base}/api/v1/admin/news/events"))
+            .header("Authorization", format!("Bearer {secret}"))
+            .json(&json!({
+                "cluster_ids": [post_cl_id],
+                "sensitivity_tier": "trending",
+                "is_approved": false,
+                "is_pinned_spotlight": true,
+                "title_en": "Draft Created Unapproved"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::CREATED);
+        let post_body: Value = post_resp.json().await.unwrap();
+        let post_ev_id: Uuid = post_body["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(post_body["is_approved"], false);
+        assert_eq!(post_body["is_pinned_spotlight"], false);
+
+        let post_outbox: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM realtime_outbox WHERE seq > $1 AND event_type LIKE 'developing_event_%'",
+        )
+        .bind(max_seq_post)
+        .fetch_one(&pool_t)
+        .await
+        .unwrap();
+        assert_eq!(post_outbox, 0);
+
+        let _ = sqlx::query("UPDATE news_clusters SET developing_event_id = NULL WHERE id = $1")
+            .bind(post_cl_id)
+            .execute(&pool_t)
+            .await;
+        let _ = sqlx::query("DELETE FROM news_clusters WHERE id = ANY($1)")
+            .bind(vec![sibling_cl_id, post_cl_id])
+            .execute(&pool_t)
+            .await;
+        let _ = sqlx::query("DELETE FROM developing_events WHERE id = $1")
+            .bind(post_ev_id)
+            .execute(&pool_t)
+            .await;
+    })
+    .await;
+
+    let _ = sqlx::query("DELETE FROM realtime_outbox WHERE seq > $1")
+        .bind(max_seq_before)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM alerts WHERE id = $1")
+        .bind(alert_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query(
+        "UPDATE developing_events SET root_cluster_id = NULL, latest_cluster_id = NULL WHERE id = $1",
+    )
+    .bind(ev_id)
+    .execute(&pool)
+    .await;
+    let _ = sqlx::query("DELETE FROM news_clusters WHERE id = $1")
+        .bind(cluster_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM developing_events WHERE id = $1")
+        .bind(ev_id)
+        .execute(&pool)
+        .await;
+
+    outcome.expect("approval_gate_hides_unapproved_and_force_retired_and_drives_admin_lifecycle failed");
 }

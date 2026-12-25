@@ -4,29 +4,33 @@ use std::str::FromStr;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{FromRequestParts, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware;
 use axum::response::Response;
-use axum::routing::{patch, post};
+use axum::routing::{get, patch};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgConnection};
+use sqlx::{FromRow, PgConnection, Postgres, QueryBuilder};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::Settings;
 use crate::db::repo::{DevelopingEventRow, insert_outbox_event, strip_fact_attributions};
-use crate::error::{ApiError, AppBytes, AppPath};
+use crate::error::{ApiError, AppBytes, AppPath, AppQuery};
 use crate::models::DoubleOption;
-use crate::models::map_contract::{DevelopingEventStatus, DevelopingEventTier};
+use crate::models::map_contract::{
+    DEFAULT_TIMEZONE, DevelopingEventStatus, DevelopingEventSummary, DevelopingEventTier,
+};
 use crate::routes::events::build_developing_event_summaries;
-use crate::time::{bst, compute_affected_dates, parse_uuid};
+use crate::search::rrf::escape_like;
+use crate::time::{bst, compute_affected_dates, now_bst_iso, parse_uuid, to_bst_iso};
 
 const RETURNING_EVENT_COLUMNS: &str = r#"
     id,
@@ -55,12 +59,105 @@ const RETURNING_EVENT_COLUMNS: &str = r#"
     is_pinned_spotlight,
     pinned_at,
     is_force_retired,
+    is_approved,
+    approved_at,
     is_manual_title,
     is_manual_summary,
     current_revision_no,
     created_at,
     updated_at
 "#;
+
+const DEFAULT_ADMIN_LIST_LIMIT: i64 = 50;
+const MIN_ADMIN_LIST_LIMIT: i64 = 1;
+const MAX_ADMIN_LIST_LIMIT: i64 = 100;
+
+/// Review bucket filter for `GET /api/v1/admin/news/events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminReviewState {
+    Pending,
+    Live,
+    Retired,
+    All,
+}
+
+impl FromStr for AdminReviewState {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pending" => Ok(Self::Pending),
+            "live" => Ok(Self::Live),
+            "retired" => Ok(Self::Retired),
+            "all" => Ok(Self::All),
+            _ => Err("invalid review_state"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListAdminEventsQuery {
+    review_state: Option<String>,
+    tier: Option<String>,
+    q: Option<String>,
+    limit: Option<String>,
+}
+
+/// Tab counts returned alongside `GET /api/v1/admin/news/events`.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct AdminDevelopingEventCounts {
+    pub pending: i64,
+    pub live: i64,
+    pub retired: i64,
+    pub all: i64,
+}
+
+/// Admin representation of a `DevelopingEvent`, flattening the public summary and
+/// adding operator review metadata without duplicating `is_pinned_spotlight`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminDevelopingEventItem {
+    #[serde(flatten)]
+    pub summary: DevelopingEventSummary,
+    pub is_approved: bool,
+    pub approved_at: Option<String>,
+    pub pinned_at: Option<String>,
+    pub is_force_retired: bool,
+    pub is_manual_title: bool,
+    pub is_manual_summary: bool,
+    pub current_revision_no: i32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Response body for `GET /api/v1/admin/news/events`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminDevelopingEventListResponse {
+    pub timezone: String,
+    pub generated_at: String,
+    pub counts: AdminDevelopingEventCounts,
+    pub items: Vec<AdminDevelopingEventItem>,
+}
+
+fn to_admin_item(row: &DevelopingEventRow, summary: DevelopingEventSummary) -> AdminDevelopingEventItem {
+    AdminDevelopingEventItem {
+        summary,
+        is_approved: row.is_approved,
+        approved_at: row.approved_at.map(to_bst_iso),
+        pinned_at: row.pinned_at.map(to_bst_iso),
+        is_force_retired: row.is_force_retired,
+        is_manual_title: row.is_manual_title,
+        is_manual_summary: row.is_manual_summary,
+        current_revision_no: row.current_revision_no,
+        created_at: to_bst_iso(row.created_at),
+        updated_at: to_bst_iso(row.updated_at),
+    }
+}
+
+fn is_event_public(event: &DevelopingEventRow) -> bool {
+    event.is_approved
+        && !event.is_force_retired
+        && matches!(event.status.as_str(), "developing" | "monitoring")
+}
 
 /// Request body for `POST /api/v1/admin/news/events`.
 #[derive(Debug, Deserialize)]
@@ -70,6 +167,7 @@ pub struct CreateDevelopingEventRequest {
     pub sensitivity_tier: DevelopingEventTier,
     #[serde(default)]
     pub is_pinned_spotlight: bool,
+    pub is_approved: Option<bool>,
     pub title_en: Option<String>,
     pub title_bn: Option<String>,
     pub situation_summary_en: Option<String>,
@@ -81,6 +179,7 @@ pub struct CreateDevelopingEventRequest {
 #[serde(deny_unknown_fields)]
 pub struct PatchDevelopingEventRequest {
     pub is_pinned_spotlight: Option<bool>,
+    pub is_approved: Option<bool>,
     pub status: Option<DevelopingEventStatus>,
     pub is_force_retired: Option<bool>,
     pub sensitivity_tier: Option<DevelopingEventTier>,
@@ -138,14 +237,25 @@ struct RetiredAlertRow {
     expires_at: Option<DateTime<Utc>>,
 }
 
-/// Mount admin Developing Events override endpoints on an Axum router.
+async fn add_no_store_header(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// Mount admin Developing Events review & override endpoints on an Axum router.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/admin/news/events", post(create_developing_event_admin))
+        .route(
+            "/api/v1/admin/news/events",
+            get(list_developing_events_admin).post(create_developing_event_admin),
+        )
         .route(
             "/api/v1/admin/news/events/{event_id}",
             patch(patch_developing_event_admin),
         )
+        .layer(middleware::map_response(add_no_store_header))
 }
 
 /// Fail-closed static Bearer authentication against `settings.admin_api_key`.
@@ -267,8 +377,210 @@ fn json_bytes_response(status: StatusCode, body: Vec<u8>) -> Response {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
         .body(Body::from(body))
         .expect("valid JSON response")
+}
+
+fn parse_admin_limit(raw: Option<&str>) -> Result<i64, ApiError> {
+    let Some(val) = raw else {
+        return Ok(DEFAULT_ADMIN_LIST_LIMIT);
+    };
+    let parsed = val.trim().parse::<i64>().map_err(|_| {
+        ApiError::invalid_parameter("Request parameter validation failed.").with_details(json!({
+            "errors": [{
+                "type": "int_parsing",
+                "loc": ["query", "limit"],
+                "msg": "Input should be a valid integer",
+                "input": val,
+            }]
+        }))
+    })?;
+    if !(MIN_ADMIN_LIST_LIMIT..=MAX_ADMIN_LIST_LIMIT).contains(&parsed) {
+        return Err(ApiError::invalid_parameter("Request parameter validation failed.")
+            .with_details(json!({
+                "errors": [{
+                    "type": "value_error",
+                    "loc": ["query", "limit"],
+                    "msg": format!("Input should be between {MIN_ADMIN_LIST_LIMIT} and {MAX_ADMIN_LIST_LIMIT}"),
+                    "input": val,
+                }]
+            })));
+    }
+    Ok(parsed)
+}
+
+/// List developing events across review states (`GET /api/v1/admin/news/events`).
+async fn list_developing_events_admin(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    AppQuery(query): AppQuery<ListAdminEventsQuery>,
+) -> Result<Response, ApiError> {
+    let review_state = match query.review_state.as_deref() {
+        None => AdminReviewState::Pending,
+        Some(raw) => AdminReviewState::from_str(raw).map_err(|_| {
+            ApiError::invalid_parameter("Request parameter validation failed.").with_details(json!({
+                "errors": [{
+                    "type": "literal_error",
+                    "loc": ["query", "review_state"],
+                    "msg": "Input should be 'pending', 'live', 'retired', or 'all'",
+                    "input": raw,
+                }]
+            }))
+        })?,
+    };
+
+    let tier = match query.tier.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => Some(DevelopingEventTier::from_str(raw.trim()).map_err(|_| {
+            ApiError::invalid_parameter("Request parameter validation failed.").with_details(json!({
+                "errors": [{
+                    "type": "literal_error",
+                    "loc": ["query", "tier"],
+                    "msg": "Input should be 'crisis' or 'trending'",
+                    "input": raw,
+                }]
+            }))
+        })?),
+    };
+
+    let limit = parse_admin_limit(query.limit.as_deref())?;
+    let search_pattern = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", escape_like(s)));
+
+    let counts = sqlx::query_as::<_, AdminDevelopingEventCounts>(
+        r#"
+        SELECT
+            COUNT(*) FILTER (
+                WHERE is_approved = FALSE
+                  AND is_force_retired = FALSE
+                  AND status IN ('developing', 'monitoring')
+            ) AS pending,
+            COUNT(*) FILTER (
+                WHERE is_approved = TRUE
+                  AND is_force_retired = FALSE
+                  AND status IN ('developing', 'monitoring')
+            ) AS live,
+            COUNT(*) FILTER (
+                WHERE is_force_retired = TRUE
+                   OR status IN ('resolved', 'archived')
+            ) AS retired,
+            COUNT(*) AS all
+        FROM developing_events
+        "#,
+    )
+    .fetch_one(&state.pool)
+    .await?;
+
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "SELECT {RETURNING_EVENT_COLUMNS} FROM developing_events"
+    ));
+    let mut has_where = false;
+    let push_cond = |qb: &mut QueryBuilder<Postgres>, has_where: &mut bool| {
+        if *has_where {
+            qb.push(" AND ");
+        } else {
+            qb.push(" WHERE ");
+            *has_where = true;
+        }
+    };
+
+    match review_state {
+        AdminReviewState::Pending => {
+            push_cond(&mut qb, &mut has_where);
+            qb.push(
+                "is_approved = FALSE AND is_force_retired = FALSE \
+                 AND status IN ('developing', 'monitoring')",
+            );
+        }
+        AdminReviewState::Live => {
+            push_cond(&mut qb, &mut has_where);
+            qb.push(
+                "is_approved = TRUE AND is_force_retired = FALSE \
+                 AND status IN ('developing', 'monitoring')",
+            );
+        }
+        AdminReviewState::Retired => {
+            push_cond(&mut qb, &mut has_where);
+            qb.push("(is_force_retired = TRUE OR status IN ('resolved', 'archived'))");
+        }
+        AdminReviewState::All => {}
+    }
+
+    if let Some(t) = tier {
+        push_cond(&mut qb, &mut has_where);
+        qb.push("sensitivity_tier = ");
+        qb.push_bind(t.as_str());
+    }
+
+    if let Some(ref pattern) = search_pattern {
+        push_cond(&mut qb, &mut has_where);
+        qb.push("(title_en ILIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR title_bn ILIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR situation_summary_en ILIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\' OR situation_summary_bn ILIKE ");
+        qb.push_bind(pattern.clone());
+        qb.push(" ESCAPE '\\')");
+    }
+
+    match review_state {
+        AdminReviewState::Pending => {
+            qb.push(" ORDER BY spotlight_score DESC, last_development_at DESC, id ASC");
+        }
+        AdminReviewState::Live => {
+            qb.push(
+                " ORDER BY is_pinned_spotlight DESC, pinned_at DESC NULLS LAST, \
+                 spotlight_score DESC, last_development_at DESC, id ASC",
+            );
+        }
+        AdminReviewState::Retired | AdminReviewState::All => {
+            qb.push(" ORDER BY updated_at DESC, last_development_at DESC, id ASC");
+        }
+    }
+    qb.push(" LIMIT ");
+    qb.push_bind(limit);
+
+    let rows = qb
+        .build_query_as::<DevelopingEventRow>()
+        .fetch_all(&state.pool)
+        .await?;
+
+    let mut conn = state.pool.acquire().await?;
+    let summaries = build_developing_event_summaries(
+        &mut conn,
+        &state.settings.news_portal_base_url,
+        &rows,
+    )
+    .await?;
+    drop(conn);
+
+    let items: Vec<AdminDevelopingEventItem> = rows
+        .iter()
+        .zip(summaries)
+        .map(|(row, summary)| to_admin_item(row, summary))
+        .collect();
+
+    let payload = AdminDevelopingEventListResponse {
+        timezone: DEFAULT_TIMEZONE.to_string(),
+        generated_at: now_bst_iso(),
+        counts,
+        items,
+    };
+
+    let body_vec = serde_json::to_vec(&payload).map_err(|err| {
+        tracing::error!(error = %err, "Failed to serialize admin developing events list");
+        ApiError::internal("An internal server error occurred.")
+    })?;
+
+    Ok(json_bytes_response(StatusCode::OK, body_vec))
 }
 
 fn parse_admin_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, ApiError> {
@@ -515,10 +827,12 @@ async fn recompute_event_aggregates_sql(
             is_pinned_spotlight = $22,
             pinned_at = $23,
             is_force_retired = $24,
-            is_manual_title = $25,
-            is_manual_summary = $26,
-            current_revision_no = $27,
-            updated_at = $28
+            is_approved = $25,
+            approved_at = $26,
+            is_manual_title = $27,
+            is_manual_summary = $28,
+            current_revision_no = $29,
+            updated_at = $30
         WHERE id = $1
         "#,
     )
@@ -546,6 +860,8 @@ async fn recompute_event_aggregates_sql(
     .bind(event.is_pinned_spotlight)
     .bind(event.pinned_at)
     .bind(event.is_force_retired)
+    .bind(event.is_approved)
+    .bind(event.approved_at)
     .bind(event.is_manual_title)
     .bind(event.is_manual_summary)
     .bind(event.current_revision_no)
@@ -672,7 +988,9 @@ async fn create_developing_event_admin(
         format!("{} {}", root_cl.summary_bn, latest_cl.summary_bn)
     };
 
-    if payload.is_pinned_spotlight {
+    let is_approved = payload.is_approved.unwrap_or(true);
+    let effective_pinned = is_approved && payload.is_pinned_spotlight;
+    if effective_pinned {
         sqlx::query(
             r#"
             UPDATE developing_events
@@ -701,7 +1019,8 @@ async fn create_developing_event_admin(
             .situation_summary_bn
             .as_deref()
             .is_some_and(|s| !s.is_empty());
-    let pinned_at = payload.is_pinned_spotlight.then_some(now_utc);
+    let pinned_at = effective_pinned.then_some(now_utc);
+    let approved_at = is_approved.then_some(now_utc);
 
     let insert_sql = format!(
         r#"
@@ -724,6 +1043,8 @@ async fn create_developing_event_admin(
             is_pinned_spotlight,
             pinned_at,
             is_force_retired,
+            is_approved,
+            approved_at,
             is_manual_title,
             is_manual_summary,
             current_revision_no,
@@ -733,7 +1054,7 @@ async fn create_developing_event_admin(
         VALUES (
             $1, 'developing', $2, $3, NULL, $4, $5, $6, $7, '[]'::jsonb,
             $8, '{{}}'::text[], $9, $10, '{{}}'::text[], $11, $12,
-            FALSE, $13, $14, 1, $15, $15
+            FALSE, $13, $14, $15, $16, 1, $17, $17
         )
         RETURNING {RETURNING_EVENT_COLUMNS}
         "#
@@ -750,8 +1071,10 @@ async fn create_developing_event_admin(
         .bind(&latest_cl.district_id)
         .bind(root_cl.event_time)
         .bind(latest_cl.event_time)
-        .bind(payload.is_pinned_spotlight)
+        .bind(effective_pinned)
         .bind(pinned_at)
+        .bind(is_approved)
+        .bind(approved_at)
         .bind(is_manual_title)
         .bind(is_manual_summary)
         .bind(now_utc)
@@ -797,20 +1120,23 @@ async fn create_developing_event_admin(
     affected_dates.sort();
     affected_dates.dedup();
 
-    let outbox_payload = serde_json::to_value(&summary).map_err(|err| {
-        tracing::error!(error = %err, "Failed to serialize developing_event_upserted payload");
-        ApiError::internal("An internal server error occurred.")
-    })?;
-    insert_outbox_event(
-        &mut *tx,
-        "developing_event_upserted",
-        event.primary_district_id.as_deref(),
-        &affected_dates,
-        &outbox_payload,
-    )
-    .await?;
+    if event.is_approved {
+        let outbox_payload = serde_json::to_value(&summary).map_err(|err| {
+            tracing::error!(error = %err, "Failed to serialize developing_event_upserted payload");
+            ApiError::internal("An internal server error occurred.")
+        })?;
+        insert_outbox_event(
+            &mut *tx,
+            "developing_event_upserted",
+            event.primary_district_id.as_deref(),
+            &affected_dates,
+            &outbox_payload,
+        )
+        .await?;
+    }
 
-    let body_vec = serde_json::to_vec(&summary).map_err(|err| {
+    let admin_item = to_admin_item(&event, summary);
+    let body_vec = serde_json::to_vec(&admin_item).map_err(|err| {
         tracing::error!(error = %err, "Failed to serialize created developing event summary");
         ApiError::internal("An internal server error occurred.")
     })?;
@@ -845,8 +1171,41 @@ async fn patch_developing_event_admin(
             ApiError::event_not_found("No developing event found for the given ID.")
         })?;
 
+    let was_public = is_event_public(&event);
+    let was_visible_anywhere = event.is_approved && !event.is_force_retired;
+
+    if let Some(approved) = payload.is_approved {
+        if approved {
+            event.is_approved = true;
+            if event.approved_at.is_none() {
+                event.approved_at = Some(now_utc);
+            }
+        } else {
+            event.is_approved = false;
+            event.approved_at = None;
+            event.is_pinned_spotlight = false;
+            event.pinned_at = None;
+        }
+    }
+
+    if let Some(tier) = payload.sensitivity_tier {
+        event.sensitivity_tier = tier.as_str().to_owned();
+    }
+
+    if let Some(status) = payload.status {
+        event.status = status.as_str().to_owned();
+    }
+
+    if let Some(force_retired) = payload.is_force_retired {
+        event.is_force_retired = force_retired;
+    }
+
+    if event.is_force_retired && matches!(event.status.as_str(), "developing" | "monitoring") {
+        event.status = DevelopingEventStatus::Archived.as_str().to_owned();
+    }
+
     if let Some(pin) = payload.is_pinned_spotlight {
-        if pin {
+        if pin && is_event_public(&event) {
             sqlx::query(
                 r#"
                 UPDATE developing_events
@@ -863,28 +1222,40 @@ async fn patch_developing_event_admin(
             event.is_pinned_spotlight = false;
             event.pinned_at = None;
         }
+    } else if !was_public && is_event_public(&event) && event.is_pinned_spotlight {
+        // Defensively clear any stale pin carried from before approval/restoration so
+        // approving an old row never produces two simultaneously pinned spotlights.
+        event.is_pinned_spotlight = false;
+        event.pinned_at = None;
     }
 
-    if let Some(tier) = payload.sensitivity_tier {
-        event.sensitivity_tier = tier.as_str().to_owned();
+    if !is_event_public(&event) {
+        event.is_pinned_spotlight = false;
+        event.pinned_at = None;
     }
 
-    if let Some(status) = payload.status {
-        event.status = status.as_str().to_owned();
-    }
-
-    if let Some(force_retired) = payload.is_force_retired {
-        event.is_force_retired = force_retired;
-        if force_retired && matches!(event.status.as_str(), "developing" | "monitoring") {
-            event.status = DevelopingEventStatus::Archived.as_str().to_owned();
+    for (field_name, opt) in [
+        ("title_en", &payload.title_en),
+        ("title_bn", &payload.title_bn),
+        ("situation_summary_en", &payload.situation_summary_en),
+        ("situation_summary_bn", &payload.situation_summary_bn),
+    ] {
+        if let DoubleOption::Value(val) = opt
+            && val.trim().is_empty()
+        {
+            return Err(ApiError::invalid_parameter(format!(
+                "Field '{field_name}' cannot be blank; pass null to reset."
+            )));
         }
     }
 
+    let mut reset_llm_copy = false;
     let title_any_present = !payload.title_en.is_missing() || !payload.title_bn.is_missing();
     if title_any_present {
         let title_has_value = payload.title_en.is_value() || payload.title_bn.is_value();
         if !title_has_value {
             event.is_manual_title = false;
+            reset_llm_copy = true;
         } else {
             if let DoubleOption::Value(val) = payload.title_en {
                 event.title_en = val;
@@ -903,6 +1274,7 @@ async fn patch_developing_event_admin(
             payload.situation_summary_en.is_value() || payload.situation_summary_bn.is_value();
         if !summary_has_value {
             event.is_manual_summary = false;
+            reset_llm_copy = true;
         } else {
             if let DoubleOption::Value(val) = payload.situation_summary_en {
                 event.situation_summary_en = val;
@@ -950,6 +1322,19 @@ async fn patch_developing_event_admin(
 
     event.current_revision_no += 1;
     event.updated_at = now_utc;
+    if reset_llm_copy {
+        // Backdate updated_at slightly below the newest member cluster's updated_at so the
+        // worker's cluster_updated_newer check triggers LLM re-synthesis on the next tick.
+        let max_cl_updated: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT MAX(updated_at) FROM news_clusters WHERE developing_event_id = $1",
+        )
+        .bind(eid)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(max_ts) = max_cl_updated {
+            event.updated_at = event.updated_at.min(max_ts - chrono::Duration::seconds(1));
+        }
+    }
     recompute_event_aggregates_sql(&mut tx, &mut event, now_utc).await?;
 
     let summary = build_developing_event_summaries(
@@ -971,26 +1356,15 @@ async fn patch_developing_event_admin(
             .to_string(),
     ];
 
-    let is_retired_status = matches!(event.status.as_str(), "resolved" | "archived");
-    if is_retired_status || event.is_force_retired {
+    let is_public_now = is_event_public(&event);
+    let retired_alerts = if !is_public_now {
         let refs = vec![format!("event:{}", event.id)];
-        retire_incident_alerts_for_refs(&mut tx, &refs, now_utc).await?;
-    }
-
-    if is_retired_status {
-        let retired_payload = json!({
-            "id": event.id.to_string(),
-            "status": event.status,
-        });
-        insert_outbox_event(
-            &mut *tx,
-            "developing_event_retired",
-            event.primary_district_id.as_deref(),
-            &affected_dates,
-            &retired_payload,
-        )
-        .await?;
+        retire_incident_alerts_for_refs(&mut tx, &refs, now_utc).await?
     } else {
+        0
+    };
+
+    if is_public_now {
         let upserted_payload = serde_json::to_value(&summary).map_err(|err| {
             tracing::error!(error = %err, "Failed to serialize developing_event_upserted payload");
             ApiError::internal("An internal server error occurred.")
@@ -1003,15 +1377,38 @@ async fn patch_developing_event_admin(
             &upserted_payload,
         )
         .await?;
+    } else if was_public || (was_visible_anywhere && (!event.is_approved || event.is_force_retired))
+    {
+        let retired_status = if matches!(event.status.as_str(), "resolved" | "archived") {
+            event.status.as_str()
+        } else {
+            "archived"
+        };
+        let retired_payload = json!({
+            "id": event.id.to_string(),
+            "status": retired_status,
+        });
+        insert_outbox_event(
+            &mut *tx,
+            "developing_event_retired",
+            event.primary_district_id.as_deref(),
+            &affected_dates,
+            &retired_payload,
+        )
+        .await?;
     }
 
-    let body_vec = serde_json::to_vec(&summary).map_err(|err| {
+    let admin_item = to_admin_item(&event, summary);
+    let body_vec = serde_json::to_vec(&admin_item).map_err(|err| {
         tracing::error!(error = %err, "Failed to serialize patched developing event summary");
         ApiError::internal("An internal server error occurred.")
     })?;
 
     tx.commit().await?;
     state.caches.invalidate_events_mutation();
+    if retired_alerts > 0 {
+        state.caches.alerts_overlay.invalidate_all();
+    }
 
     Ok(json_bytes_response(StatusCode::OK, body_vec))
 }

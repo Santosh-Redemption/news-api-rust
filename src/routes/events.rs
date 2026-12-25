@@ -688,6 +688,8 @@ mod tests {
             is_pinned_spotlight: false,
             pinned_at: None,
             is_force_retired: false,
+            is_approved: true,
+            approved_at: None,
             is_manual_title: false,
             is_manual_summary: false,
             current_revision_no: 1,

@@ -250,7 +250,8 @@ pub fn push_search_pre_filter(
             "EXISTS (SELECT 1 FROM developing_events de_f \
              WHERE de_f.id = {alias}.developing_event_id \
              AND de_f.status IN ('developing', 'monitoring') \
-             AND de_f.is_force_retired IS FALSE)"
+             AND de_f.is_force_retired IS FALSE \
+             AND de_f.is_approved IS TRUE)"
         ));
     }
 

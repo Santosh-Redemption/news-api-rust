@@ -61,7 +61,7 @@ impl Settings {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or(defaults.news_portal_base_url),
-            admin_api_key: env::var("ADMIN_API_KEY").unwrap_or_default(),
+            admin_api_key: admin_api_key_from_opt(env::var("ADMIN_API_KEY").ok().as_deref()),
             host: env::var("HOST")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -84,6 +84,11 @@ impl Settings {
     pub fn pg_connect_options(&self) -> Result<PgConnectOptions, String> {
         parse_pg_connect_options(&self.database_url)
     }
+}
+
+/// Trim `ADMIN_API_KEY` so whitespace-only values fail closed as disabled (`503 ADMIN_DISABLED`).
+pub fn admin_api_key_from_opt(raw: Option<&str>) -> String {
+    raw.map(str::trim).unwrap_or_default().to_owned()
 }
 
 /// Normalize Python/asyncpg Postgres DSNs and map `?ssl=` / `?sslmode=` to `PgSslMode`.
@@ -199,5 +204,12 @@ mod tests {
             settings.cors_origins_list(),
             vec!["https://a.example".to_owned(), "https://b.example".to_owned()]
         );
+    }
+
+    #[test]
+    fn trims_admin_api_key_value() {
+        assert_eq!(admin_api_key_from_opt(None), "");
+        assert_eq!(admin_api_key_from_opt(Some("   \t\n ")), "");
+        assert_eq!(admin_api_key_from_opt(Some("  secret-123  ")), "secret-123");
     }
 }

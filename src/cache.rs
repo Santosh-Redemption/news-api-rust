@@ -128,10 +128,13 @@ impl AppCaches {
         }
     }
 
-    /// Invalidate caches affected by admin developing-event mutations
-    /// (matches `admin_events.py::_invalidate_events_cache`).
+    /// Invalidate all caches affected by developing-event mutations (approval, unapproval,
+    /// pinning, retiring, or cluster membership changes).
     pub fn invalidate_events_mutation(&self) {
         self.developing_events.invalidate_all();
+        self.day_slice.invalidate_all();
+        self.search.invalidate_all();
+        self.facets.invalidate_all();
         self.clusters.invalidate_all();
         self.cluster_trace.invalidate_all();
     }
@@ -260,19 +263,19 @@ mod tests {
         assert!(caches.clusters.get(&clusters_key).await.is_some());
         assert!(caches.cluster_trace.get(&trace_key).await.is_some());
 
-        // 2. developing_event_upserted clears developing_events, clusters, cluster_trace.
+        // 2. developing_event_upserted clears developing_events, day_slice, search, facets, clusters, cluster_trace.
         seed_all(&caches).await;
         caches
             .invalidate_for_outbox_event("developing_event_upserted", &["2026-12-20".to_string()])
             .await;
         assert!(caches.developing_events.get(&events_key).await.is_none());
+        assert!(caches.day_slice.get(&ds20).await.is_none());
+        assert!(caches.day_slice.get(&ds21).await.is_none());
+        assert!(caches.search.get(&search_key).await.is_none());
+        assert!(caches.facets.get(&facets_key).await.is_none());
         assert!(caches.clusters.get(&clusters_key).await.is_none());
         assert!(caches.cluster_trace.get(&trace_key).await.is_none());
-        assert!(caches.day_slice.get(&ds20).await.is_some());
-        assert!(caches.day_slice.get(&ds21).await.is_some());
         assert!(caches.alerts_overlay.get(&alerts_key).await.is_some());
-        assert!(caches.search.get(&search_key).await.is_some());
-        assert!(caches.facets.get(&facets_key).await.is_some());
 
         // 3. cluster_upserted evicts matching day_slice dates + search, facets, clusters, cluster_trace.
         seed_all(&caches).await;
